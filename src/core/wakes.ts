@@ -2,9 +2,8 @@ import { fileURLToPath } from "node:url";
 import { truncate } from "../agents/types.ts";
 import type { Config } from "../config.ts";
 import type { SlackApi } from "../slack/api.ts";
-import type { ThreadTarget } from "../slack/render.ts";
 import type { Store, ThreadRow, WakeRow } from "../store.ts";
-import { SessionsBusy, type SessionManager } from "./manager.ts";
+import { SessionsBusy, storedSpec, storedTarget, type SessionManager } from "./manager.ts";
 import { roughDuration, utcMinute } from "./when.ts";
 
 /** Holds the `bridge` command that agent processes find first on their PATH. */
@@ -145,13 +144,8 @@ export class Waker {
     const thread = await this.threadOf(wake);
     if (!thread) return false;
     if (thread.restricted) throw new WakeRefused("the session is read-only");
-    const isDm = thread.channel.startsWith("D");
-    const target: ThreadTarget = {
-      channel: thread.channel,
-      threadTs: thread.thread_ts,
-      ...(isDm ? {} : { recipientUserId: thread.started_by ?? config.ownerUserId, teamId }),
-    };
-    const { binding } = await manager.getOrOpen(target, { agent: thread.agent, cwd: thread.cwd, model: thread.model ?? undefined, kind: thread.kind });
+    const target = storedTarget(thread, config.ownerUserId, teamId);
+    const { binding } = await manager.getOrOpen(target, storedSpec(thread));
     const from = wake.origin ? ` from \`${wake.origin}\`` : "";
     await api.postMessage({ channel: target.channel, thread_ts: target.threadTs, text: `⏰ wake #${wake.id}${from}: ${truncate(wake.note.replace(/\s+/g, " "), 300)}` });
     store.touchThread(target.channel, target.threadTs);

@@ -240,6 +240,7 @@ By default, configuration is loaded from `~/.config/agent-bridge/config.json` (o
 | `fileMaxMB` | `50` | Maximum download size (MB) per Slack attachment. |
 | `fileRetentionDays` | `7` | Delete downloaded Slack attachments older than this many days. |
 | `backfillMinutes` | `30` | Lookback window on startup for missed Slack Socket Mode messages. |
+| `resumeInterruptedHours` | `6` | A turn cut off by a bridge restart is resumed on start (the agent is told it was interrupted) if it started within this many hours; older ones, or `0`, only get a notice in their thread. |
 | `cronCatchUp` | `"run"` | Missed schedule policy on startup: `"run"`, `"notify"`, or `"off"`. |
 | `cronCatchUpHours` | `12` | Only catch up schedules missed within this many hours. |
 | `dbPath` | `~/.local/share/agent-bridge/bridge.db` | SQLite database path (defaults to `telegram.db` when `telegram` is set and `dbPath` is omitted). |
@@ -276,7 +277,8 @@ By default, configuration is loaded from `~/.config/agent-bridge/config.json` (o
 - **Session lifecycle:** Idle sessions are closed after `idleMinutes`, and the least recently used idle session is evicted when `maxLiveSessions` is reached. The next reply resumes the session from SQLite.
 - **Stall watchdog (Slack):** Warns in the thread after `stallMinutes` without agent events, and optionally aborts after `stallAbortMinutes`.
 - **Missed-message backfill (Slack):** Because Socket Mode can drop events, the bridge scans the owner's DM, its recently active threads and every channel the bot is a member of on startup (up to `backfillMinutes`), on reconnect, and every 2 minutes. Each channel's scan resumes after the newest message the previous scan read, so a failed scan leaves no gap; new replies are found in threads started within the last 3 hours. Messages are claimed in SQLite before dispatch so each event is handled at most once. If an owner DM is found only by backfill, Slack has stopped pushing events: the bridge polls the DM every 15 seconds and tells the owner once until live events return.
-- **Schedules:** Overlapping firings of the same schedule are skipped while a previous run is still active. Missed firings within `cronCatchUpHours` follow `cronCatchUp` (`run`, `notify`, or `off`). Failed firings notify the owner via DM.
+- **Schedules:** Overlapping firings of the same schedule are skipped while a previous run is still active. Missed firings within `cronCatchUpHours` follow `cronCatchUp` (`run`, `notify`, or `off`). Failed firings notify the owner via DM. The scheduler re-reads the `schedules` table every 30 seconds, so a schedule added, removed, paused or re-timed directly in the database takes effect without a restart.
+- **Restarts:** The bridge records which threads have a turn running. After a restart (or crash) it posts a notice in each thread whose turn was cut off and, within `resumeInterruptedHours`, resumes the session and tells the agent to check the state and continue. Runs that never ended are closed as aborted, and the owner of a silent schedule whose run was cut off is told by DM.
 - **Per-agent memory caps (Linux):** When `agentMemoryMax` is set and `systemd-run --user --scope` is available, each agent process runs inside its own memory-capped scope with swap disabled (`MemorySwapMax=0`), isolating OOM kills from the bridge itself.
 
 ## Development & Testing

@@ -20,6 +20,8 @@ export interface ThreadRow {
   display: string | null;
   /** 1 after `!stop` in a channel thread: only messages that mention the bot (or `!` commands) reach the agent. */
   mention_only: number;
+  /** When the running turn started; null when no turn runs. Still set at startup: a restart cut the turn off. */
+  turn_started_at: number | null;
   created_at: number;
   last_active: number;
 }
@@ -155,6 +157,7 @@ export class Store {
       ["started_by", "TEXT"],
       ["display", "TEXT"],
       ["mention_only", "INTEGER NOT NULL DEFAULT 0"],
+      ["turn_started_at", "INTEGER"],
     ];
     for (const [name, type] of threadAdded) if (!threadColumns.has(name)) this.db.exec(`ALTER TABLE threads ADD COLUMN ${name} ${type}`);
     this.db.exec(`
@@ -223,7 +226,21 @@ export class Store {
     return this.db.prepare("SELECT * FROM threads WHERE channel = ? AND thread_ts = ?").get(channel, threadTs) as ThreadRow | undefined;
   }
 
-  upsertThread(row: Omit<ThreadRow, "created_at" | "last_active" | "restricted" | "started_by" | "display" | "mention_only"> & { restricted?: number; started_by?: string | null }): void {
+  setThreadTurn(channel: string, threadTs: string, startedAt: number | null): void {
+    this.db.prepare("UPDATE threads SET turn_started_at = ? WHERE channel = ? AND thread_ts = ?").run(startedAt, channel, threadTs);
+  }
+
+  /** Threads whose turn was still running when the bridge last stopped. */
+  interruptedThreads(): ThreadRow[] {
+    return this.db.prepare("SELECT * FROM threads WHERE turn_started_at IS NOT NULL ORDER BY turn_started_at").all() as unknown as ThreadRow[];
+  }
+
+  /** Runs that never ended (the bridge stopped during them). */
+  unfinishedRuns(): RunRow[] {
+    return this.db.prepare("SELECT * FROM runs WHERE ended_at IS NULL ORDER BY id").all() as unknown as RunRow[];
+  }
+
+  upsertThread(row: Omit<ThreadRow, "created_at" | "last_active" | "restricted" | "started_by" | "display" | "mention_only" | "turn_started_at"> & { restricted?: number; started_by?: string | null }): void {
     const now = Date.now();
     this.db
       .prepare(`INSERT INTO threads (channel, thread_ts, agent, session_id, cwd, model, kind, restricted, started_by, created_at, last_active)
