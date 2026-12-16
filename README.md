@@ -136,6 +136,18 @@ bridge wake list | bridge wake cancel <id>
 
 A wake is stored in the bridge's SQLite database, so it survives restarts; one that came due while the bridge was down is delivered on start and says how late it is. At its time the bridge posts `⏰ wake #id` in the thread and sends the note to the session, resuming it if it was released. `--from NAME` marks a wake as coming from a script, and the agent is told to treat its text as information rather than instructions. `--id KEY` makes a repeated call return the pending wake with that key instead of adding another; once it is delivered or cancelled the key is free again. A delivery that fails in a way that may pass (Slack or the agent failing to start) is retried three times, a minute apart and more, before the wake is marked failed. A silent schedule's wake waits until the run ends and then continues in the run's answer thread (or a new one, if the run posted nothing). 🔒 read-only sessions get no `bridge` command.
 
+### Judge: replies meant for someone else
+
+In a bridge thread that only you and the bot write in, every reply goes to the agent. Once colleagues write there too, some of your replies are for them. With a `judge` in the config, a plain reply (no mention, no `!` command) in such a thread first goes to a small classifier model, which sees the thread (the last 20 messages, who wrote each, and which one is new) and gives the probability that the reply is meant for the agent. Below `threshold` the reply is left alone; a mention always gets through. If the judge fails or takes longer than `timeoutMs`, the reply goes to the agent as before. DMs are never judged.
+
+```json
+"judge": { "kind": "decisions", "baseUrl": "https://your-gateway.example/v1", "model": "jev-latest", "threshold": 0.5 }
+```
+
+- `kind: "decisions"` calls `POST <baseUrl>/systemone` with a decision model (such as Jev): one yes-or-no question, answered as a probability, typically in under a second.
+- `kind: "chat"` calls `POST <baseUrl>/chat/completions` with any chat model and asks for `{"probability": …}`; `chatOptions` is merged into the request (for example `{ "reasoning_effort": "minimal" }` for a thinking model).
+- The API key is read from `JUDGE_API_KEY` in the bridge's environment; agents never inherit it.
+
 ### 4. Streaming & Display Modes
 
 - **`display: "concise"` (default)** — Folds a turn's tool calls and intermediate narration into a single updating progress card (summarized at completion, e.g., `5 steps · Bash ×3, Read ×2`) while streaming only the final answer as text. Text is held for up to 2.5 seconds; if a tool call follows, it becomes the progress card title instead of streaming into the answer.
@@ -244,6 +256,7 @@ By default, configuration is loaded from `~/.config/agent-bridge/config.json` (o
 | `fileRetentionDays` | `7` | Delete downloaded Slack attachments older than this many days. |
 | `backfillMinutes` | `30` | Lookback window on startup for missed Slack Socket Mode messages. |
 | `resumeInterruptedHours` | `6` | A turn cut off by a bridge restart is resumed on start (the agent is told it was interrupted) if it started within this many hours; older ones, or `0`, only get a notice in their thread. |
+| `judge` | `null` | A classifier that decides whether a plain reply in a thread other people also write in is meant for the agent. See [Judge](#judge-replies-meant-for-someone-else). |
 | `cronCatchUp` | `"run"` | Missed schedule policy on startup: `"run"`, `"notify"`, or `"off"`. |
 | `cronCatchUpHours` | `12` | Only catch up schedules missed within this many hours. |
 | `dbPath` | `~/.local/share/agent-bridge/bridge.db` | SQLite database path (defaults to `telegram.db` when `telegram` is set and `dbPath` is omitted). |

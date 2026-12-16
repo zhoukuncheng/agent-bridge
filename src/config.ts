@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AcpAgentConfig } from "./agents/acp.ts";
 import type { OarAgentConfig } from "./agents/oar.ts";
+import type { JudgeConfig } from "./core/judge.ts";
 
 export type AgentConfig = ({ kind: "oar" } & OarAgentConfig) | ({ kind: "acp" } & AcpAgentConfig);
 
@@ -70,6 +71,12 @@ export interface Config {
    * when it started within this many hours; older ones, or 0, only get a notice in their thread.
    */
   resumeInterruptedHours: number;
+  /**
+   * A classifier that decides whether a reply in a bridge thread that other people also write in
+   * is meant for the agent; replies it judges are not are left alone. null (default): every reply
+   * from an allowed user goes to the agent. Its API key is read from JUDGE_API_KEY.
+   */
+  judge: JudgeConfig | null;
 }
 
 export function expandHome(path: string): string {
@@ -116,6 +123,7 @@ export const defaultConfig: Config = {
   cronCatchUp: "run",
   cronCatchUpHours: 12,
   resumeInterruptedHours: 6,
+  judge: null,
 };
 
 export function unknownKeys(raw: object): string[] {
@@ -131,6 +139,10 @@ export function loadConfig(path = process.env.AGENT_BRIDGE_CONFIG ?? "~/.config/
   if (!config.ownerUserId) throw new Error("config: ownerUserId is required");
   if (!config.allowUsers.length) config.allowUsers = [config.ownerUserId];
   if (config.telegram) return config; // the Telegram bridge picks providers itself; the checks below are Slack's
+  if (config.judge) {
+    const { kind, baseUrl, model } = config.judge;
+    if ((kind !== "decisions" && kind !== "chat") || !baseUrl || !model) throw new Error('config: judge needs kind ("decisions" or "chat"), baseUrl and model');
+  }
   if (!config.agents[config.defaultAgent]) throw new Error(`config: defaultAgent ${config.defaultAgent} is not in agents`);
   const restricted = config.agents[config.restrictedAgent];
   if (!restricted || restricted.kind !== "oar" || restricted.runtime !== "claude") {
