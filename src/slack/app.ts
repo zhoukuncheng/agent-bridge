@@ -41,9 +41,12 @@ export function createSlackApp(opts: {
   botUserId: string;
   onMessage: (msg: InboundMessage) => Promise<void>;
   onConnected?: () => void;
+  /** Any message or mention event arrived, even one the bridge ignores. */
+  onEvent?: () => void;
 }): App {
   const app = new App({ token: opts.botToken, appToken: opts.appToken, socketMode: true, logLevel: LogLevel.WARN });
   const dispatch = (event: Record<string, any>) => {
+    opts.onEvent?.();
     const msg = toInbound(event, opts.teamId, opts.botUserId);
     if (msg) void opts.onMessage(msg).catch((err) => console.error("message handling failed", err));
   };
