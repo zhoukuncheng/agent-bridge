@@ -130,6 +130,10 @@ export class Store {
     return this.db.prepare("INSERT OR IGNORE INTO handled (channel, ts, at) VALUES (?, ?, ?)").run(channel, ts, Date.now()).changes > 0;
   }
 
+  isClaimed(channel: string, ts: string): boolean {
+    return this.db.prepare("SELECT 1 FROM handled WHERE channel = ? AND ts = ?").get(channel, ts) !== undefined;
+  }
+
   pruneHandled(olderThanMs: number): void {
     this.db.prepare("DELETE FROM handled WHERE at < ?").run(Date.now() - olderThanMs);
   }

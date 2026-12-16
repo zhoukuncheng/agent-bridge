@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { createBridge } from "../src/bridge.ts";
 import { defaultConfig, type Config } from "../src/config.ts";
+import { Backfill } from "../src/core/backfill.ts";
 import { SessionBinding } from "../src/core/binding.ts";
 import { toInbound } from "../src/slack/app.ts";
 import { Store } from "../src/store.ts";
@@ -61,6 +62,31 @@ test("backfill routes owner messages Socket Mode never delivered, once", async (
   ]);
   await bridge.backfill.run(Date.now() - 60_000);
   await waitFor(() => drivers.claude.sessions[0]!.inputs.includes("dropped reply"));
+});
+
+test("a DM that only backfill found marks the live path degraded until a live event arrives", async () => {
+  const { bridge, slack, drivers, config } = setup();
+  const backfill = new Backfill({ api: bridge.api, store: bridge.store, router: bridge.router, config, botUserId: BOT }, Date.now() - 120_000);
+  const now = Date.now() / 1000;
+  // Sent 3 s ago: the live event may still be on its way, so it does not count as missed.
+  slack.channelHistory.set("DOWNER", [{ ts: (now - 3).toFixed(6), user: OWNER, text: "just sent" }]);
+  await backfill.run(Date.now() - 60_000);
+  assert.equal(backfill.degraded, false);
+
+  slack.channelHistory.set("DOWNER", [{ ts: (now - 40).toFixed(6), user: OWNER, text: "never pushed" }]);
+  await backfill.run(Date.now() - 60_000, { dmOnly: true });
+  assert.equal(backfill.degraded, true);
+  await waitFor(() => drivers.claude.sessions.some((s) => s.inputs.includes("never pushed")));
+  const notices = () => slack.posts().filter((p) => p.channel === "DOWNER" && p.text.startsWith("⚠️ Slack is not delivering live events"));
+  assert.equal(notices().length, 1);
+
+  backfill.noteLiveEvent();
+  assert.equal(backfill.degraded, false);
+  // Missing again soon after: degraded again, but the owner is not told twice.
+  slack.channelHistory.set("DOWNER", [{ ts: (now - 30).toFixed(6), user: OWNER, text: "dropped again" }]);
+  await backfill.run(Date.now() - 60_000);
+  assert.equal(backfill.degraded, true);
+  assert.equal(notices().length, 1);
 });
 
 test("missed cron firings are caught up once and the owner is told", async () => {

@@ -31,6 +31,7 @@ const app = createSlackApp({
   botUserId: auth.user_id!,
   onMessage: (msg) => bridge.router.handle(msg),
   onConnected: () => void backfill.run(Date.now() - Math.min(config.backfillMinutes, 10) * 60_000),
+  onEvent: () => backfill.noteLiveEvent(),
 });
 
 // Where the last run left off: messages after it that were never handled get picked up.
@@ -41,6 +42,10 @@ const timers = [
   setInterval(heartbeat, 60_000),
   // Cheap safety net for events Socket Mode dropped while connected.
   setInterval(() => void backfill.run(Date.now() - 5 * 60_000), 120_000),
+  // While Slack pushes no events, check the owner DM often enough that the bridge does not look hung.
+  setInterval(() => {
+    if (backfill.degraded) void backfill.run(Date.now() - 5 * 60_000, { dmOnly: true });
+  }, 15_000),
   setInterval(() => {
     store.pruneHandled(7 * 86_400_000);
     pruneAttachments(expandHome(config.filesDir), config.fileRetentionDays);
