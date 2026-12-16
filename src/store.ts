@@ -80,7 +80,44 @@ export interface RunRow {
   ended_at: number | null;
   outcome: string | null;
   error: string | null;
+  session_id: string | null;
 }
+
+export type WakeState = "pending" | "delivered" | "cancelled" | "failed";
+
+export interface WakeRow {
+  id: number;
+  /** `<channel>:<thread_ts>` for a thread's session, `<channel>:run-<id>` for a silent run's. */
+  scope: string;
+  /** Caller-chosen id: a second wake with the same key in the same scope returns the first. */
+  wake_key: string | null;
+  channel: string;
+  thread_ts: string | null;
+  run_id: number | null;
+  due_at: number;
+  note: string;
+  /** Who set it, as the caller says (`--from`); null for the session itself. */
+  origin: string | null;
+  created_at: number;
+  state: WakeState;
+  delivered_at: number | null;
+  error: string | null;
+  /** Failed deliveries so far; a wake is retried a few times before it fails. */
+  attempts: number;
+}
+
+export interface NewWake {
+  channel: string;
+  threadTs?: string | null;
+  runId?: number | null;
+  dueAt: number;
+  note: string;
+  origin?: string | null;
+  key?: string | null;
+}
+
+export const wakeScope = (channel: string, threadTs?: string | null, runId?: number | null) =>
+  threadTs ? `${channel}:${threadTs}` : `${channel}:run-${runId}`;
 
 export class Store {
   readonly db: DatabaseSync;
@@ -90,6 +127,7 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS threads (
         channel TEXT NOT NULL, thread_ts TEXT NOT NULL, agent TEXT NOT NULL, session_id TEXT NOT NULL,
         cwd TEXT NOT NULL, model TEXT, kind TEXT NOT NULL, created_at INTEGER NOT NULL, last_active INTEGER NOT NULL,
@@ -123,7 +161,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS handled (channel TEXT NOT NULL, ts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, ts));
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS backfill_cursor (channel TEXT PRIMARY KEY, ts TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS wakes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, wake_key TEXT, channel TEXT NOT NULL, thread_ts TEXT,
+        run_id INTEGER, due_at INTEGER NOT NULL, note TEXT NOT NULL, origin TEXT, created_at INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending', delivered_at INTEGER, error TEXT, attempts INTEGER NOT NULL DEFAULT 0);
+      CREATE UNIQUE INDEX IF NOT EXISTS wakes_pending_key ON wakes (scope, wake_key) WHERE wake_key IS NOT NULL AND state = 'pending';
+      CREATE INDEX IF NOT EXISTS wakes_due ON wakes (state, due_at);
     `);
+    const runColumns = new Set((this.db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+    if (!runColumns.has("session_id")) this.db.exec("ALTER TABLE runs ADD COLUMN session_id TEXT");
   }
 
   /** Claims a Slack message for handling; false when it was already handled (live event, backfill or before a restart). */
@@ -253,6 +299,61 @@ export class Store {
 
   finishRun(id: number, outcome: string, error?: string): void {
     this.db.prepare("UPDATE runs SET ended_at = ?, outcome = ?, error = ? WHERE id = ?").run(Date.now(), outcome, error ?? null, id);
+  }
+
+  setRunThread(id: number, threadTs: string): void {
+    this.db.prepare("UPDATE runs SET thread_ts = ? WHERE id = ?").run(threadTs, id);
+  }
+
+  setRunSession(id: number, sessionId: string): void {
+    this.db.prepare("UPDATE runs SET session_id = ? WHERE id = ?").run(sessionId, id);
+  }
+
+  getRun(id: number): RunRow | undefined {
+    return this.db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as RunRow | undefined;
+  }
+
+  /** Adds a wake; with the key of a wake still pending in its scope, returns that wake instead (`existing`). */
+  addWake(wake: NewWake): { row: WakeRow; existing: boolean } {
+    const scope = wakeScope(wake.channel, wake.threadTs, wake.runId);
+    if (wake.key) {
+      const found = this.db.prepare("SELECT * FROM wakes WHERE scope = ? AND wake_key = ? AND state = 'pending'").get(scope, wake.key) as WakeRow | undefined;
+      if (found) return { row: found, existing: true };
+    }
+    const result = this.db
+      .prepare("INSERT INTO wakes (scope, wake_key, channel, thread_ts, run_id, due_at, note, origin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(scope, wake.key ?? null, wake.channel, wake.threadTs ?? null, wake.runId ?? null, wake.dueAt, wake.note, wake.origin ?? null, Date.now());
+    return { row: this.getWake(Number(result.lastInsertRowid))!, existing: false };
+  }
+
+  getWake(id: number): WakeRow | undefined {
+    return this.db.prepare("SELECT * FROM wakes WHERE id = ?").get(id) as WakeRow | undefined;
+  }
+
+  dueWakes(now = Date.now()): WakeRow[] {
+    return this.db.prepare("SELECT * FROM wakes WHERE state = 'pending' AND due_at <= ? ORDER BY due_at, id").all(now) as unknown as WakeRow[];
+  }
+
+  pendingWakes(scope: string): WakeRow[] {
+    return this.db.prepare("SELECT * FROM wakes WHERE scope = ? AND state = 'pending' ORDER BY due_at, id").all(scope) as unknown as WakeRow[];
+  }
+
+  finishWake(id: number, state: Exclude<WakeState, "pending">, error?: string): void {
+    this.db.prepare("UPDATE wakes SET state = ?, delivered_at = ?, error = ? WHERE id = ?").run(state, Date.now(), error ?? null, id);
+  }
+
+  /** A delivery failed in a way that may pass: try again at `dueAt`. */
+  retryWake(id: number, dueAt: number, error: string): void {
+    this.db.prepare("UPDATE wakes SET attempts = attempts + 1, due_at = ?, error = ? WHERE id = ?").run(dueAt, error, id);
+  }
+
+  /** Cancels a pending wake of `scope`; false when there is none with that id. */
+  cancelWake(id: number, scope: string): boolean {
+    return this.db.prepare("UPDATE wakes SET state = 'cancelled', delivered_at = ? WHERE id = ? AND scope = ? AND state = 'pending'").run(Date.now(), id, scope).changes > 0;
+  }
+
+  pruneWakes(olderThanMs: number): void {
+    this.db.prepare("DELETE FROM wakes WHERE state != 'pending' AND delivered_at < ?").run(Date.now() - olderThanMs);
   }
 
   lastRuns(scheduleId: number, limit = 1): RunRow[] {

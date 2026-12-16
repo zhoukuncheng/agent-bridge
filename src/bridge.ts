@@ -9,6 +9,7 @@ import { Backfill } from "./core/backfill.ts";
 import { SessionManager } from "./core/manager.ts";
 import { Router } from "./core/router.ts";
 import { Runner } from "./core/runner.ts";
+import { binDir, Waker, wakeEnv, wakeSystemNote } from "./core/wakes.ts";
 import { Scheduler } from "./sched/scheduler.ts";
 import { RedactingSlackApi, Redactor } from "./security/redact.ts";
 import type { SlackApi } from "./slack/api.ts";
@@ -98,6 +99,7 @@ export interface Bridge {
   scheduler: Scheduler;
   router: Router;
   backfill: Backfill;
+  waker: Waker;
   shutdown(): Promise<void>;
 }
 
@@ -116,13 +118,15 @@ export function createBridge(opts: {
   const { config } = opts;
   // Everything the bridge posts goes through the redactor.
   const api = new RedactingSlackApi(opts.api, opts.redactor ?? Redactor.fromEnvironment());
-  const store = opts.store ?? new Store(expandHome(config.dbPath));
+  const dbPath = expandHome(config.dbPath);
+  const store = opts.store ?? new Store(dbPath);
   const drivers = opts.drivers ?? createDrivers(config);
   const manager = new SessionManager(drivers, store, api, {
     idleMinutes: config.idleMinutes,
     maxLiveSessions: config.maxLiveSessions,
     renderOptions: { display: config.display, ...opts.renderOptions },
     stall: { warnMinutes: config.stallMinutes, abortMinutes: config.stallAbortMinutes, ...(opts.stallCheckMs ? { checkMs: opts.stallCheckMs } : {}) },
+    sessionExtras: (target) => ({ env: wakeEnv(dbPath, target), pathPrepend: binDir, systemNote: wakeSystemNote }),
   });
   const runner = new Runner(manager, store, api);
   const scheduler = new Scheduler(store, runner, manager, api, {
@@ -133,6 +137,7 @@ export function createBridge(opts: {
   });
   const router = new Router({ config, store, api, manager, runner, scheduler, botUserId: opts.botUserId, teamId: opts.teamId });
   const backfill = new Backfill({ api, store, router, config, botUserId: opts.botUserId });
+  const waker = new Waker({ store, api, manager, config, teamId: opts.teamId });
   return {
     store,
     api,
@@ -141,8 +146,10 @@ export function createBridge(opts: {
     scheduler,
     router,
     backfill,
+    waker,
     async shutdown() {
       scheduler.stop();
+      waker.stop();
       await manager.shutdown();
       store.close();
     },

@@ -5,7 +5,8 @@ import { expandHome, type Config } from "../config.ts";
 import type { SlackApi } from "../slack/api.ts";
 import type { ThreadTarget } from "../slack/render.ts";
 import { Scheduler } from "../sched/scheduler.ts";
-import type { ScheduleRow, Store } from "../store.ts";
+import { wakeScope, type ScheduleRow, type Store } from "../store.ts";
+import { utcMinute } from "./when.ts";
 import { decodeSlackText, helpText, parseCommand, stripMention, type RunOptions } from "./commands.ts";
 import type { SessionManager, SessionSpec } from "./manager.ts";
 import type { Runner } from "./runner.ts";
@@ -320,6 +321,8 @@ export class Router {
         : "no session in this thread",
       `live sessions: ${this.deps.manager.liveCount()}/${this.deps.config.maxLiveSessions}`,
     ];
+    const wakes = this.deps.store.pendingWakes(wakeScope(msg.channel, anchor));
+    if (wakes.length) lines.push(`pending wakes: ${wakes.map((w) => `#${w.id} at ${utcMinute(w.due_at)}`).join(", ")}`);
     await this.reply(msg.channel, anchor, lines.join("\n"));
   }
 

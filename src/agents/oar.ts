@@ -1,5 +1,5 @@
 import { defaultRuntimes, type Event, type Runtime, type Session } from "@botiverse/oar";
-import { bridgeSecretEnv, Emitter, truncate, type AgentDriver, type AgentEvent, type AgentSession, type OpenOptions, type SendResult } from "./types.ts";
+import { agentPath, bridgeSecretEnv, Emitter, truncate, type AgentDriver, type AgentEvent, type AgentSession, type OpenOptions, type SendResult } from "./types.ts";
 
 export interface OarAgentConfig {
   /** OAR runtime id: claude, codex, antigravity, pi, ... */
@@ -162,6 +162,7 @@ export class OarDriver implements AgentDriver {
     const disallowedTools = isClaude
       ? [...secretPathRules(this.config.secretPaths ?? []), ...(options.restricted ? restrictedClaudeDenied : [])]
       : [];
+    const appendSystemPrompt = [this.config.appendSystemPrompt, options.systemNote].filter(Boolean).join("\n\n");
     const session = await this.runtime.session(installation, {
       cwd: options.cwd,
       ...(model ? { model } : {}),
@@ -169,9 +170,9 @@ export class OarDriver implements AgentDriver {
       ...(launchArgs.length ? { launchArgs } : {}),
       ...(disallowedTools.length ? { disallowedTools } : {}),
       ...(options.restricted ? { userConfiguration: "exclude" as const } : {}),
-      ...(this.config.appendSystemPrompt ? { appendSystemPrompt: this.config.appendSystemPrompt } : {}),
+      ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       // null removes a variable from what the runtime process inherits.
-      env: { ...this.config.env, ...Object.fromEntries(bridgeSecretEnv.map((name) => [name, null])) },
+      env: { ...this.config.env, ...options.env, ...agentPath(options.pathPrepend, this.config.env), ...Object.fromEntries(bridgeSecretEnv.map((name) => [name, null])) },
     });
     return new OarSession(this.name, session);
   }

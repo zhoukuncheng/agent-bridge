@@ -176,10 +176,6 @@ export class Scheduler extends ScheduleTimer {
     else await this.fireStreamed(row, timeout);
   }
 
-  private setRunThread(runId: number, ts: string): void {
-    this.store.db.prepare("UPDATE runs SET thread_ts = ? WHERE id = ?").run(ts, runId);
-  }
-
   private async fireExec(row: ScheduleRow, timeout: number): Promise<void> {
     const runId = this.store.startRun(row.id, row.channel, "", "exec");
     const result = await runShell(row.prompt, row.cwd, timeout);
@@ -190,7 +186,7 @@ export class Scheduler extends ScheduleTimer {
     else if (result.code === 0) text = `⏰ ✅ ${head}\n\n${output || "(no output)"}`;
     else text = `⏰ ❌ ${head}${output ? `\n\n${output}` : ""}\n\nerror: exit code ${result.code}`;
     const { ts } = await this.api.postMessage({ channel: row.channel, text });
-    this.setRunThread(runId, ts);
+    this.store.setRunThread(runId, ts);
     const outcome = result.timedOut ? "aborted" : result.code === 0 ? "completed" : "failed";
     this.store.finishRun(runId, outcome, outcome === "completed" ? undefined : `exit ${result.code}`);
   }
@@ -198,16 +194,18 @@ export class Scheduler extends ScheduleTimer {
   private async fireSilent(row: ScheduleRow, timeout: number): Promise<void> {
     const spec = { agent: row.agent, cwd: row.cwd, model: row.model ?? undefined, kind: "cron" as const };
     const runId = this.store.startRun(row.id, row.channel, "", row.agent);
-    const result = await runHeadless(this.manager, spec, row.prompt, timeout);
+    const result = await runHeadless(this.manager, spec, row.prompt, timeout, { channel: row.channel, runId });
+    if (result.sessionId) this.store.setRunSession(runId, result.sessionId);
     let text = result.answer === "NO_REPLY" ? "" : result.answer;
     if (result.outcome !== "completed") {
       text = `⏰ ❌ *${scheduleLabel(row)}* ${result.outcome}${result.error ? `: ${result.error}` : ""}${text ? `\n\n${text}` : ""}`;
     }
     if (text) {
       const { ts } = await this.api.postMessage({ channel: row.channel, text: truncate(text, 39_000) });
-      this.setRunThread(runId, ts);
+      this.store.setRunThread(runId, ts);
       // Replying in the answer's thread continues the run's session.
       if (result.sessionId) {
+        // A wake set during the run (`bridge wake`) finds this thread through the run.
         this.store.upsertThread({ channel: row.channel, thread_ts: ts, agent: row.agent, session_id: result.sessionId, cwd: row.cwd, model: row.model, kind: "cron" });
       }
     }

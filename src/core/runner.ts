@@ -3,6 +3,7 @@ import type { ThreadTarget } from "../slack/render.ts";
 import type { Store } from "../store.ts";
 import type { TurnResult } from "./binding.ts";
 import type { SessionManager, SessionSpec } from "./manager.ts";
+import type { WakeTarget } from "./wakes.ts";
 
 export interface HeadlessResult extends TurnResult {
   /** Text the agent wrote after its last tool call: its final answer. */
@@ -22,10 +23,10 @@ export interface OneShotRequest {
  * Runs a prompt with no Slack output while it works and returns the final answer.
  * Used by silent schedules, which post only the result.
  */
-export async function runHeadless(manager: SessionManager, spec: SessionSpec, prompt: string, timeoutMinutes: number): Promise<HeadlessResult> {
+export async function runHeadless(manager: SessionManager, spec: SessionSpec, prompt: string, timeoutMinutes: number, wakeTarget?: WakeTarget): Promise<HeadlessResult> {
   let session;
   try {
-    session = await manager.openDetached(spec);
+    session = await manager.openDetached(spec, wakeTarget);
   } catch (err) {
     return { outcome: "failed", error: (err as Error).message, answer: "" };
   }

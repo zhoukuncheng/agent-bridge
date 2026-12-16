@@ -1,6 +1,8 @@
 // The bridge's own agent contract. Slack code depends only on this, so a runtime
 // can move between OAR and a direct protocol client without touching rendering.
 
+import { delimiter } from "node:path";
+
 export type TurnOutcome = "completed" | "aborted" | "failed";
 
 export type AgentEvent =
@@ -38,6 +40,12 @@ export interface OpenOptions {
   restricted?: boolean;
   /** With `restricted`: reads are allowed only under this directory (guests). */
   readRoot?: string;
+  /** Added to the agent process environment (the bridge's own tokens are removed regardless). */
+  env?: Record<string, string>;
+  /** Put in front of the agent's PATH (the configured one, or the bridge's own). */
+  pathPrepend?: string;
+  /** Appended to the system prompt by runtimes that support it, after the agent's configured text. */
+  systemNote?: string;
 }
 
 export interface AgentDriver {
@@ -63,6 +71,13 @@ export class Emitter {
       }
     }
   }
+}
+
+/** PATH for an agent process: `prepend` first, then the agent's configured PATH or the bridge's. */
+export function agentPath(prepend: string | undefined, configured: Record<string, string> | undefined): Record<string, string> {
+  if (!prepend) return {};
+  const base = configured?.PATH ?? process.env.PATH ?? "";
+  return { PATH: base ? `${prepend}${delimiter}${base}` : prepend };
 }
 
 export function truncate(text: string, max: number): string {
