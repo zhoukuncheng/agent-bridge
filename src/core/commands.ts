@@ -18,6 +18,8 @@ export interface CronAddOptions extends RunOptions {
   silent?: boolean;
   /** The prompt is a shell command run with `sh -c`; its output is posted. */
   exec?: boolean;
+  /** Shell command run first: no stdout skips the agent run; stdout is given to the agent. */
+  gate?: string;
 }
 
 export type Command =
@@ -63,7 +65,7 @@ function readToken(text: string, pos: number): { token: string; end: number } | 
   return { token: text.slice(pos, end), end };
 }
 
-const valueOptions = new Set(["agent", "model", "cwd", "timeout", "channel", "mode", "tz", "name"]);
+const valueOptions = new Set(["agent", "model", "cwd", "timeout", "channel", "mode", "tz", "name", "gate"]);
 const flagOptions = new Set(["silent", "exec"]);
 
 /** Parses leading `--name value` options; the rest of the text (verbatim) is the prompt. */
@@ -145,6 +147,7 @@ export function parseCommand(input: string): Command {
         const mode = parsed.options.mode;
         if (mode && mode !== "fresh" && mode !== "continue") return { kind: "error", message: "--mode must be fresh or continue" };
         if (!parsed.rest) return { kind: "error", message: "!cron add needs a prompt" };
+        if (parsed.options.gate && parsed.options.exec === "true") return { kind: "error", message: "--gate is for agent schedules, not --exec ones" };
         return {
           kind: "cron_add",
           options: {
@@ -156,6 +159,7 @@ export function parseCommand(input: string): Command {
             name: parsed.options.name,
             silent: parsed.options.silent === "true",
             exec: parsed.options.exec === "true",
+            ...(parsed.options.gate ? { gate: parsed.options.gate } : {}),
           },
           prompt: parsed.rest,
         };
@@ -181,8 +185,9 @@ export const helpText = [
   "• Mention me (or DM me) to start a session; each session lives in its own thread. Reply in the thread to continue.",
   "• `!chat` (or `!new`) `--agent A [--model M] [--cwd DIR] <prompt>` — start a session with a specific agent from the config.",
   "• `!run [--agent A] [--timeout MIN] <prompt>` — one-shot task; the thread can still be continued afterwards.",
-  '• `!cron add "0 9 * * 1-5" [--name N] [--agent A] [--channel here|dm|#chan] [--mode fresh|continue] [--tz Asia/Shanghai] [--timeout MIN] [--silent] [--exec] <prompt or shell command>`',
+  '• `!cron add "0 9 * * 1-5" [--name N] [--agent A] [--channel here|dm|#chan] [--mode fresh|continue] [--tz Asia/Shanghai] [--timeout MIN] [--silent] [--exec] [--gate CMD] <prompt or shell command>`',
   "  `--silent` posts only the final answer; `--exec` runs the text with `sh -c` and posts its output.",
+  '  `--gate "<cmd>"` runs a command first: no output means nothing to do (no agent run), output goes to the agent; a failing gate is a failed run. A failing schedule is reported once, until it succeeds again.',
   "• `!cron list` · `!cron run <id>` · `!cron pause <id>` · `!cron resume <id>` · `!cron rm <id>`",
   "• In a session thread: `!stop` interrupts the turn and, in a channel, stops answering replies that don't mention me · `!status` · `!release` frees the process (the next reply resumes) · `!verbose` / `!concise` switch how tool calls are shown.",
   "• 🔒 Sessions started in a thread with other people's messages are read-only. `!trust [prompt]` gives the agent full tools.",

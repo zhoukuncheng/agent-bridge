@@ -119,6 +119,9 @@ Commands are plain messages starting with `!` (no Slack slash commands are requi
 - `--mode fresh` opens a new thread on every firing; `--mode continue` reuses one thread and resumes its session.
 - `--silent` skips headers and streaming, posting only the final answer (`NO_REPLY` posts nothing). Replying to the posted answer resumes the session.
 - `--exec` executes the prompt as a shell command via `sh -c` in the schedule's working directory and posts stdout/stderr.
+- `--gate "<cmd>"` (agent schedules) runs a shell command first, in the schedule's working directory. Empty stdout means there is nothing to do: no agent run, no post. Any stdout is handed to the agent after the prompt. A non-zero exit or a timeout (at most 10 minutes) is a failed run. Write debug output to stderr. This keeps a frequent check from costing an agent turn when it finds nothing.
+- Exec and gate commands get `BRIDGE_SCHEDULE_ID`, `BRIDGE_DUE` (when the run was due, ISO 8601) and `BRIDGE_DUE_TIMES` (how many of its times passed; more than 1 for a catch-up). A catch-up agent run is told in its prompt how late it is, so it can decide whether the work is still worth doing.
+- A failing schedule is reported once (in its channel, or by DM for errors before it runs); later failures stay quiet until a run succeeds, and the owner is then told it works again. `!cron list` shows the last run, firings skipped because the previous run was still going, and a failure streak.
 
 ### Wakes: the agent comes back by itself
 

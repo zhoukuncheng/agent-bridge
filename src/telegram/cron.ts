@@ -40,6 +40,7 @@ export async function cronCommand(text: string, ctx: CronContext): Promise<strin
       return cronList(ctx);
     case "cron_add": {
       const { options } = command;
+      if (options.gate) return "--gate is not available on Telegram yet.";
       if (options.agent || options.model || options.channel) {
         return `--agent, --model and --channel are not available on Telegram: schedules post to the chat where they were added and use the shared ${cronUsage} selection.`;
       }

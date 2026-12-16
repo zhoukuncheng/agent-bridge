@@ -3,7 +3,10 @@ import { bridgeSecretEnv } from "../agents/types.ts";
 
 export interface ExecResult {
   code: number | null;
+  /** stdout and stderr together, as they came. */
   output: string;
+  /** stdout alone. */
+  stdout: string;
   timedOut: boolean;
 }
 
@@ -14,11 +17,16 @@ export function runShell(command: string, cwd: string, timeoutMinutes: number, e
   return new Promise((resolve) => {
     const child = spawn("sh", ["-c", command], { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let output = "";
+    let stdout = "";
     const append = (chunk: Buffer) => {
       output += chunk.toString();
       if (output.length > 200_000) output = output.slice(-200_000);
     };
-    child.stdout.on("data", append);
+    child.stdout.on("data", (chunk: Buffer) => {
+      append(chunk);
+      stdout += chunk.toString();
+      if (stdout.length > 200_000) stdout = stdout.slice(-200_000);
+    });
     child.stderr.on("data", append);
     let timedOut = false;
     const timer = timeoutMinutes > 0 ? setTimeout(() => {
@@ -32,11 +40,11 @@ export function runShell(command: string, cwd: string, timeoutMinutes: number, e
     }, timeoutMinutes * 60_000) : undefined;
     child.on("error", (err) => {
       clearTimeout(timer);
-      resolve({ code: null, output: `failed to start: ${err.message}`, timedOut: false });
+      resolve({ code: null, output: `failed to start: ${err.message}`, stdout: "", timedOut: false });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code, output, timedOut });
+      resolve({ code, output, stdout, timedOut });
     });
   });
 }

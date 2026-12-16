@@ -60,7 +60,8 @@ export class TelegramService extends ScheduleTimer {
     if (!row.exec) {
       const selection = cronSelection(this.store, this.config.telegram!);
       if (!row.silent) await this.bot.send(target, `⏰ ${row.name ?? row.id}`);
-      return this.turn(target, "cron:" + row.id, row.prompt, { cwd: row.cwd, timeout, resume: row.mode === "continue", schedule: row.id, selection });
+      await this.turn(target, "cron:" + row.id, row.prompt, { cwd: row.cwd, timeout, resume: row.mode === "continue", schedule: row.id, selection });
+      return this.succeeded(row.id);
     }
     const run = this.store.startRun(row.id, row.channel, "", "exec");
     try {
@@ -68,6 +69,7 @@ export class TelegramService extends ScheduleTimer {
       if (result.timedOut || result.code !== 0) throw new Error(`exit ${result.code}: ${result.output.slice(-2000)}`);
       await this.bot.send(target, result.output.trim() || "Done (no output).");
       this.store.finishRun(run, "completed");
+      await this.succeeded(row.id);
     } catch (err) {
       this.store.finishRun(run, "failed", (err as Error).message);
       throw err;

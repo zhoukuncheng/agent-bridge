@@ -44,6 +44,13 @@ export interface ScheduleRow {
   /** 1: no header or streaming; post only the final answer (cc-connect's silent). */
   silent: number;
   timeout_min: number | null;
+  /**
+   * Shell command run before an agent schedule: no stdout means nothing to do (no agent run);
+   * stdout is handed to the agent with the prompt; a non-zero exit is a failed run.
+   */
+  gate: string | null;
+  /** Set at the first failure of a streak (the owner was told then); cleared by a run that succeeds. */
+  failing_since: number | null;
   /** Where an imported schedule came from, e.g. cc-connect:3625cb51; keeps imports idempotent. */
   origin: string | null;
   mode: ScheduleMode;
@@ -66,6 +73,7 @@ export interface NewScheduleRow {
   exec?: boolean;
   silent?: boolean;
   timeout_min?: number | null;
+  gate?: string | null;
   origin?: string | null;
   mode: ScheduleMode;
   enabled?: boolean;
@@ -83,6 +91,8 @@ export interface RunRow {
   outcome: string | null;
   error: string | null;
   session_id: string | null;
+  /** The last part of a command's output (exec schedules and gates). */
+  output: string | null;
 }
 
 export type WakeState = "pending" | "delivered" | "cancelled" | "failed";
@@ -149,6 +159,8 @@ export class Store {
       ["silent", "INTEGER NOT NULL DEFAULT 0"],
       ["timeout_min", "INTEGER"],
       ["origin", "TEXT"],
+      ["gate", "TEXT"],
+      ["failing_since", "INTEGER"],
     ];
     for (const [name, type] of added) if (!columns.has(name)) this.db.exec(`ALTER TABLE schedules ADD COLUMN ${name} ${type}`);
     const threadColumns = new Set((this.db.prepare("PRAGMA table_info(threads)").all() as { name: string }[]).map((c) => c.name));
@@ -173,6 +185,7 @@ export class Store {
     `);
     const runColumns = new Set((this.db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map((c) => c.name));
     if (!runColumns.has("session_id")) this.db.exec("ALTER TABLE runs ADD COLUMN session_id TEXT");
+    if (!runColumns.has("output")) this.db.exec("ALTER TABLE runs ADD COLUMN output TEXT");
   }
 
   /** Claims a Slack message for handling; false when it was already handled (live event, backfill or before a restart). */
@@ -256,8 +269,8 @@ export class Store {
 
   addSchedule(row: NewScheduleRow): ScheduleRow {
     const result = this.db
-      .prepare(`INSERT INTO schedules (name, cron, tz, channel, agent, cwd, model, prompt, exec, silent, timeout_min, origin, mode, enabled, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .prepare(`INSERT INTO schedules (name, cron, tz, channel, agent, cwd, model, prompt, exec, silent, timeout_min, gate, origin, mode, enabled, created_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         row.name ?? null,
         row.cron,
@@ -270,6 +283,7 @@ export class Store {
         row.exec ? 1 : 0,
         row.silent ? 1 : 0,
         row.timeout_min ?? null,
+        row.gate ?? null,
         row.origin ?? null,
         row.mode,
         row.enabled === false ? 0 : 1,
@@ -314,8 +328,23 @@ export class Store {
     return Number(result.lastInsertRowid);
   }
 
-  finishRun(id: number, outcome: string, error?: string): void {
-    this.db.prepare("UPDATE runs SET ended_at = ?, outcome = ?, error = ? WHERE id = ?").run(Date.now(), outcome, error ?? null, id);
+  finishRun(id: number, outcome: string, error?: string, output?: string): void {
+    this.db.prepare("UPDATE runs SET ended_at = ?, outcome = ?, error = ?, output = ? WHERE id = ?").run(Date.now(), outcome, error ?? null, output ?? null, id);
+  }
+
+  setScheduleFailing(id: number, since: number | null): void {
+    this.db.prepare("UPDATE schedules SET failing_since = ? WHERE id = ?").run(since, id);
+  }
+
+  /** The last run that was not skipped, and how many firings were skipped after it. */
+  runSummary(scheduleId: number): { last?: RunRow; skipped: number } {
+    const last = this.db.prepare("SELECT * FROM runs WHERE schedule_id = ? AND outcome IS NOT 'skipped' ORDER BY id DESC LIMIT 1").get(scheduleId) as RunRow | undefined;
+    const skipped = this.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE schedule_id = ? AND outcome = 'skipped' AND id > ?").get(scheduleId, last?.id ?? 0) as { n: number };
+    return { ...(last ? { last } : {}), skipped: skipped.n };
+  }
+
+  pruneRuns(olderThanMs: number): void {
+    this.db.prepare("DELETE FROM runs WHERE ended_at IS NOT NULL AND started_at < ?").run(Date.now() - olderThanMs);
   }
 
   setRunThread(id: number, threadTs: string): void {
