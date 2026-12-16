@@ -54,3 +54,10 @@ test("Slack text decoding and mention stripping", () => {
   assert.equal(stripMention("<@U0BOT> hello <@U0BOT|bridge-bot>", "U0BOT"), "hello");
   assert.equal(decodeSlackText("a &lt;b&gt; &amp; <https://x.dev/a|x.dev/a> <https://y.dev> <#C123|general>"), "a <b> & x.dev/a (https://x.dev/a) https://y.dev <#C123>");
 });
+
+test("!cron add takes --gate for agent schedules only", () => {
+  const parsed = parseCommand('!cron add "0 * * * *" --silent --gate "python3 gate.py" review the PRs it lists');
+  assert.equal(parsed.kind, "cron_add");
+  assert.equal(parsed.kind === "cron_add" && parsed.options.gate, "python3 gate.py");
+  assert.deepEqual(parseCommand('!cron add "0 * * * *" --exec --gate "true" ls'), { kind: "error", message: "--gate is for agent schedules, not --exec ones" });
+});

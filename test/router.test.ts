@@ -283,7 +283,7 @@ test("exec schedules post the command output; failures show the exit code", asyn
   await bridge.scheduler.fire(2);
   const posts = slack.posts().filter((p) => !p.thread_ts);
   assert.match(posts.at(-2)!.text, /^⏰ ✅ \*probe\* · `echo out-1; echo err-1 >&2`\n\nout-1\nerr-1$/);
-  assert.match(posts.at(-1)!.text, /^⏰ ❌ .*error: exit code 3$/s);
+  assert.match(posts.at(-1)!.text, /^⏰ ❌ .*error: exit code 3\n\n_Later failures of this schedule stay quiet until a run succeeds._$/s);
   assert.equal(bridge.store.lastRuns(1)[0]!.outcome, "completed");
   assert.equal(bridge.store.lastRuns(2)[0]!.outcome, "failed");
   const list = msg(`<@${BOT}> !cron list`);
@@ -318,7 +318,7 @@ test("silent schedules stay quiet on NO_REPLY and report failures", async () => 
   before = slack.calls.length;
   await bridge.scheduler.fire(2);
   const post = slack.calls.slice(before)[0] as { text: string };
-  assert.match(post.text, /^⏰ ❌ \*FAIL\* failed: boom\n\necho: FAIL$/);
+  assert.match(post.text, /^⏰ ❌ \*FAIL\* failed: boom\n\necho: FAIL\n\n_Later failures/);
 });
 
 test("a message is handled once, even when delivered twice (live event, backfill, restart)", async () => {

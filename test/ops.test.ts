@@ -382,3 +382,75 @@ test("a turn that completes while the bridge is stopping is not resumed after th
   assert.equal(bridge.store.getThread("C1", root.ts)!.turn_started_at, null);
   bridge.manager.stopping = false;
 });
+
+test("gated schedules: no output skips the agent, output goes to it, a failing gate is reported once until it works", async () => {
+  const { bridge, slack, drivers } = setup();
+  const dir = mkdtempSync(join(tmpdir(), "gate-"));
+  const { writeFileSync } = await import("node:fs");
+  const gateFile = join(dir, "mode");
+  writeFileSync(gateFile, "quiet");
+  const gate = `m=$(cat ${gateFile}); if [ "$m" = quiet ]; then echo debug >&2; elif [ "$m" = found ]; then echo "PR 42 needs review"; else exit 4; fi`;
+  const row = bridge.scheduler.add({ cron: "0 0 1 1 *", channel: "C1", agent: "claude", cwd: dir, prompt: "NOREPLY review what the gate found", mode: "fresh", silent: true, gate, createdBy: OWNER, name: "reviews" });
+
+  await bridge.scheduler.fire(row.id);
+  assert.equal(drivers.claude.opens.length, 0);
+  assert.equal(bridge.store.runSummary(row.id).last!.outcome, "nothing");
+
+  writeFileSync(gateFile, "found");
+  await bridge.scheduler.fire(row.id);
+  assert.match(drivers.claude.sessions[0]!.inputs[0]!, /<gate-output>\nPR 42 needs review\n<\/gate-output>/);
+
+  writeFileSync(gateFile, "broken");
+  await bridge.scheduler.fire(row.id);
+  await bridge.scheduler.fire(row.id);
+  const failures = slack.posts().filter((p) => p.channel === "C1" && p.text.includes("gate") && p.text.includes("exit code 4"));
+  assert.equal(failures.length, 1);
+  assert.ok(bridge.store.getSchedule(row.id)!.failing_since);
+
+  writeFileSync(gateFile, "quiet");
+  await bridge.scheduler.fire(row.id);
+  assert.equal(bridge.store.getSchedule(row.id)!.failing_since, null);
+  assert.ok(slack.posts().some((p) => p.channel === "DOWNER" && p.text.includes("*reviews* ran successfully again")));
+});
+
+test("a catch-up run is told it is late; exec commands get when they were due", async () => {
+  const { bridge, drivers, slack } = setup();
+  const now = new Date();
+  const agentRow = bridge.scheduler.add({ cron: "0 * * * *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "NOREPLY hourly", mode: "fresh", silent: true, createdBy: OWNER });
+  const execRow = bridge.scheduler.add({ cron: "0 * * * *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: 'echo "due=$BRIDGE_DUE_TIMES"', mode: "fresh", exec: true, createdBy: OWNER });
+  const threeHoursAgo = now.getTime() - 3 * 3_600_000 - 60_000;
+  bridge.store.db.prepare("UPDATE schedules SET created_at = ?, last_run_at = ?").run(threeHoursAgo, threeHoursAgo);
+  await bridge.scheduler.start(now);
+  await waitFor(() => drivers.claude.sessions.length === 1 && slack.posts().some((p) => p.text.includes("due=")));
+  assert.match(drivers.claude.sessions[0]!.inputs[0]!, /^\[Late: this scheduled run was due .*; 3 of its times passed while the bridge was down/);
+  assert.ok(slack.posts().some((p) => p.text.includes("due=3")));
+  bridge.scheduler.stop();
+  void agentRow;
+  void execRow;
+});
+
+test("a firing skipped because the last run still runs is recorded and listed", async () => {
+  const { bridge, slack } = setup();
+  const row = bridge.scheduler.add({ cron: "0 0 1 1 *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "HANG", mode: "fresh", createdBy: OWNER, timeout_min: 1 });
+  const first = bridge.scheduler.fire(row.id);
+  await waitFor(() => bridge.scheduler.isRunning(row.id));
+  assert.equal(await bridge.scheduler.fire(row.id), false);
+  assert.equal(bridge.store.runSummary(row.id).skipped, 1);
+  await bridge.router.handle({ channel: "DOWNER", channelType: "im", user: OWNER, text: "!cron list", ts: "1800000000.000900" });
+  assert.ok(slack.posts().some((p) => p.text.includes("1 skipped since (still running)")));
+  void first;
+});
+
+test("a failure whose notice could not be posted does not start the quiet streak", async () => {
+  const { bridge, slack } = setup();
+  const row = bridge.scheduler.add({ cron: "0 0 1 1 *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "exit 5", mode: "fresh", exec: true, createdBy: OWNER });
+  const post = slack.postMessage.bind(slack);
+  let down = true;
+  slack.postMessage = async (m) => (down && m.channel === "C1" ? Promise.reject(new Error("channel_not_found")) : post(m));
+  await bridge.scheduler.fire(row.id).catch(() => {});
+  assert.equal(bridge.store.getSchedule(row.id)!.failing_since, null);
+  down = false;
+  await bridge.scheduler.fire(row.id);
+  assert.equal(slack.posts().filter((p) => p.channel === "C1" && p.text.includes("exit code 5")).length, 1);
+  assert.ok(bridge.store.getSchedule(row.id)!.failing_since);
+});

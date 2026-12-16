@@ -16,7 +16,7 @@ import { describeAttachments, saveAttachments } from "./attachments.ts";
 /** Other people wrote thread context: escape angle brackets so nothing in it can open or close the <thread> block. */
 const neutralize = (text: string) => text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const channelRef = (id: string) => (id.startsWith("D") ? "DM" : `<#${id}>`);
-const scheduleKind = (row: ScheduleRow) => (row.exec ? "exec" : `${row.agent} · ${row.silent ? "silent" : row.mode}`);
+const scheduleKind = (row: ScheduleRow) => (row.exec ? "exec" : `${row.agent} · ${row.silent ? "silent" : row.mode}${row.gate ? " · gated" : ""}`);
 
 export interface InboundMessage {
   channel: string;
@@ -357,6 +357,7 @@ export class Router {
       silent: command.options.silent,
       exec: command.options.exec,
       timeout_min: command.options.timeoutMinutes,
+      gate: command.options.gate,
       createdBy: msg.user,
     });
     await this.reply(
@@ -372,9 +373,12 @@ export class Router {
     return rows
       .map((row) => {
         const next = row.enabled ? this.deps.scheduler.nextRun(row.id) : null;
-        const last = this.deps.store.lastRuns(row.id)[0];
+        const { last, skipped } = this.deps.store.runSummary(row.id);
         const state = !row.enabled ? "paused" : this.deps.scheduler.isRunning(row.id) ? "running" : `next ${next ? next.toISOString() : "never"}`;
-        const lastText = last ? ` · last ${last.outcome ?? "running"}` : "";
+        const lastText =
+          (last ? ` · last ${last.outcome ?? "running"} ${utcMinute(last.started_at)}` : "") +
+          (skipped ? ` · ${skipped} skipped since (still running)` : "") +
+          (row.failing_since ? ` · ❌ failing since ${utcMinute(row.failing_since)}` : "");
         const title = row.name ? ` *${row.name}*` : "";
         return `*#${row.id}*${title} \`${row.cron}\`${row.tz ? ` (${row.tz})` : ""} · ${scheduleKind(row)} · ${channelRef(row.channel)} · ${state}${lastText}\n> ${truncate(row.prompt.replace(/\n/g, " "), 120)}`;
       })

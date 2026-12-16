@@ -50,6 +50,7 @@ const timers = [
   setInterval(() => {
     store.pruneHandled(7 * 86_400_000);
     store.pruneWakes(30 * 86_400_000);
+    store.pruneRuns(60 * 86_400_000);
     pruneAttachments(expandHome(config.filesDir), config.fileRetentionDays);
   }, 6 * 3_600_000),
 ];

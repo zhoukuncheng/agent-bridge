@@ -5,6 +5,7 @@ import type { SlackApi } from "../slack/api.ts";
 import type { NewScheduleRow, ScheduleRow, Store } from "../store.ts";
 import { truncate } from "../agents/types.ts";
 import { runShell } from "./exec.ts";
+import { roughDuration, utcMinute } from "../core/when.ts";
 
 export interface SchedulerOptions {
   runTimeoutMinutes: number;
@@ -15,6 +16,43 @@ export interface SchedulerOptions {
 }
 
 export type NewSchedule = Omit<NewScheduleRow, "created_by"> & { createdBy: string };
+
+/** When a firing was due, and how many of its times passed (more than 1 only for a catch-up). */
+export interface Due {
+  at: number;
+  times: number;
+}
+
+/** A firing that starts this long after its time is late, and is told so. */
+const LATE_AFTER_MS = 2 * 60_000;
+
+export const isLate = (due: Due | undefined, now = Date.now()) => Boolean(due && (due.times > 1 || now - due.at > LATE_AFTER_MS));
+
+/** Prepended to an agent schedule's prompt when the run is late. */
+export function lateNote(due: Due, now = Date.now()): string {
+  const missed = due.times > 1 ? `; ${due.times} of its times passed while the bridge was down, and this one run stands for all of them` : "";
+  return (
+    `[Late: this scheduled run was due ${utcMinute(due.at)}, ${roughDuration(now - due.at)} ago${missed}. ` +
+    "Decide whether it is still worth doing now; if it is not, say so in one line.]"
+  );
+}
+
+/** Environment for a schedule's commands (exec and gate): when the run was due. */
+export const dueEnv = (row: ScheduleRow, due: Due | undefined): Record<string, string> => ({
+  BRIDGE_SCHEDULE_ID: String(row.id),
+  BRIDGE_DUE: new Date(due?.at ?? Date.now()).toISOString(),
+  BRIDGE_DUE_TIMES: String(due?.times ?? 1),
+});
+
+/** How many firings of `expr` fall in (after, upTo], counting at most `cap`. */
+function firingsBetween(expr: string, tz: string | null, after: number, upTo: number, cap = 1000): number {
+  const probe = new Cron(expr, { paused: true, ...(tz ? { timezone: tz } : {}) });
+  let n = 0;
+  let at: Date | null = new Date(after);
+  while (n < cap && (at = probe.nextRun(at)) && at.getTime() <= upTo) n++;
+  probe.stop();
+  return n;
+}
 
 const signature = (row: ScheduleRow) => `${row.cron}\u0000${row.tz ?? ""}`;
 
@@ -48,7 +86,7 @@ export abstract class ScheduleTimer {
 
   /** Arms enabled schedules and returns the catch-up of missed firings (already started). */
   start(now = new Date()): Promise<void> {
-    const missed: { row: ScheduleRow; at: Date }[] = [];
+    const missed: { row: ScheduleRow; at: Date; times: number }[] = [];
     const policy = this.options.catchUp ?? "off";
     const windowMs = (this.options.catchUpHours ?? 12) * 3_600_000;
     this.reloader = setInterval(() => this.reload(), 30_000);
@@ -68,34 +106,59 @@ export abstract class ScheduleTimer {
       const previous = probe.previousRuns(1, now)[0];
       probe.stop();
       const baseline = row.last_run_at ?? row.created_at;
-      if (previous && previous.getTime() > baseline && now.getTime() - previous.getTime() <= windowMs) missed.push({ row, at: previous });
+      if (previous && previous.getTime() > baseline && now.getTime() - previous.getTime() <= windowMs) {
+        missed.push({ row, at: previous, times: Math.max(1, firingsBetween(row.cron, row.tz, baseline, now.getTime())) });
+      }
     }
     return this.catchUp(missed, policy);
   }
 
   /** Runs missed firings one at a time, telling each schedule's owner first. */
-  private async catchUp(missed: { row: ScheduleRow; at: Date }[], policy: "run" | "notify" | "off"): Promise<void> {
-    for (const { row, at } of missed) {
+  private async catchUp(missed: { row: ScheduleRow; at: Date; times: number }[], policy: "run" | "notify" | "off"): Promise<void> {
+    for (const { row, at, times } of missed) {
       const when = at.toISOString().replace("T", " ").slice(0, 16) + " UTC";
       const action = policy === "run" ? "running it now" : `run it with \`!cron run ${row.id}\``;
       await this.notifyOwner(row, `⏰ schedule #${row.id} *${scheduleLabel(row)}* missed its ${when} run while the bridge was down; ${action}.`);
-      if (policy === "run") await this.fire(row.id).catch((err) => this.reportFailure(row.id, err));
+      if (policy === "run") await this.fire(row.id, { at: at.getTime(), times }).catch((err) => this.reportFailure(row.id, err));
     }
   }
 
-  private async notifyOwner(row: ScheduleRow, text: string): Promise<void> {
+  /** False when the DM could not be sent. */
+  protected async notifyOwner(row: ScheduleRow, text: string): Promise<boolean> {
     try {
       const dm = await this.api.openDm(row.created_by);
       await this.api.postMessage({ channel: dm, text });
+      return true;
     } catch (err) {
       console.error(`schedule ${row.id}: could not notify the owner`, err);
+      return false;
     }
   }
 
   private async reportFailure(id: number, err: unknown): Promise<void> {
     console.error(`schedule ${id} failed`, err);
+    if (this.startFailing(id)) {
+      const row = this.store.getSchedule(id)!;
+      const told = await this.notifyOwner(row, `❌ schedule #${id} *${scheduleLabel(row)}* failed to run: ${(err as Error)?.message ?? String(err)}\nLater failures stay quiet until a run succeeds.`);
+      // Nobody heard of this failure: the next one is reported again.
+      if (!told) this.store.setScheduleFailing(id, null);
+    }
+  }
+
+  /** Records a failure; true only for the first of a streak, which is the one people are told about. */
+  protected startFailing(id: number): boolean {
     const row = this.store.getSchedule(id);
-    if (row) await this.notifyOwner(row, `❌ schedule #${id} *${scheduleLabel(row)}* failed to run: ${(err as Error)?.message ?? String(err)}`);
+    if (!row || row.failing_since !== null) return false;
+    this.store.setScheduleFailing(id, Date.now());
+    return true;
+  }
+
+  /** A run succeeded: ends a failure streak, and tells the owner it works again. */
+  protected async succeeded(id: number): Promise<void> {
+    const row = this.store.getSchedule(id);
+    if (!row || row.failing_since === null) return;
+    this.store.setScheduleFailing(id, null);
+    await this.notifyOwner(row, `✅ schedule #${id} *${scheduleLabel(row)}* ran successfully again (failing since ${utcMinute(row.failing_since)}).`);
   }
 
   stop(): void {
@@ -180,27 +243,38 @@ export abstract class ScheduleTimer {
     this.armedAs.delete(id);
   }
 
-  /** Runs a schedule now. Returns false when it was skipped because a run is in progress. */
-  async fire(id: number): Promise<boolean> {
+  /**
+   * Runs a schedule now. Returns false when it was skipped because a run is in progress (the skip
+   * is recorded). `due`: when it was due, for a catch-up; a regular firing is on time.
+   */
+  async fire(id: number, due?: Due): Promise<boolean> {
     const row = this.store.getSchedule(id);
     if (!row) return false;
     if (this.running.has(id)) {
       console.warn(`schedule ${id}: previous run still in progress, skipping`);
+      this.store.finishRun(this.store.startRun(id, row.channel, "", row.exec ? "exec" : row.agent), "skipped", "the previous run was still running");
       return false;
     }
     this.running.add(id);
     try {
       this.store.markScheduleRun(id);
       const timeout = row.timeout_min ?? this.options.runTimeoutMinutes;
-      await this.execute(row, timeout);
+      await this.execute(row, timeout, due);
       return true;
     } finally {
       this.running.delete(id);
     }
   }
 
-  protected abstract execute(row: ScheduleRow, timeout: number): Promise<void>;
+  protected abstract execute(row: ScheduleRow, timeout: number, due?: Due): Promise<void>;
 }
+
+/** Gate stdout handed to the agent, at most. */
+const GATE_OUTPUT_MAX = 20_000;
+/** A gate runs at most this long, or the schedule's timeout when that is shorter. */
+const GATE_TIMEOUT_MIN = 10;
+
+const tail = (text: string, max = 2000) => (text.length <= max ? text : `…${text.slice(-max)}`);
 
 export class Scheduler extends ScheduleTimer {
   private readonly runner: Runner;
@@ -212,49 +286,99 @@ export class Scheduler extends ScheduleTimer {
     this.manager = manager;
   }
 
-  protected async execute(row: ScheduleRow, timeout: number): Promise<void> {
-    if (row.exec) await this.fireExec(row, timeout);
-    else if (row.silent) await this.fireSilent(row, timeout);
-    else await this.fireStreamed(row, timeout);
+  protected async execute(row: ScheduleRow, timeout: number, due?: Due): Promise<void> {
+    if (row.exec) return this.fireExec(row, timeout, due);
+    let prompt = row.prompt;
+    if (row.gate) {
+      const found = await this.runGate(row, timeout, due);
+      if (found === undefined) return;
+      prompt += `\n\nThe schedule's gate command (\`${row.gate}\`) found the following; work from it:\n<gate-output>\n${found}\n</gate-output>`;
+    }
+    if (isLate(due)) prompt = `${lateNote(due!)}\n\n${prompt}`;
+    if (row.silent) await this.fireSilent(row, prompt, timeout);
+    else await this.fireStreamed(row, prompt, timeout);
   }
 
-  private async fireExec(row: ScheduleRow, timeout: number): Promise<void> {
+  /** Posts a failure where the schedule posts, only for the first failure of a streak. */
+  private async failed(row: ScheduleRow, text: string): Promise<{ ts: string } | undefined> {
+    if (!this.startFailing(row.id)) {
+      console.warn(`schedule ${row.id} failed again (failing since ${row.failing_since ? utcMinute(row.failing_since) : "now"}); not posted`);
+      return undefined;
+    }
+    try {
+      return await this.api.postMessage({ channel: row.channel, text: `${text}\n\n_Later failures of this schedule stay quiet until a run succeeds._` });
+    } catch (err) {
+      // Nobody saw this failure: the next one is reported again.
+      this.store.setScheduleFailing(row.id, null);
+      throw err;
+    }
+  }
+
+  /**
+   * Runs the gate command. Returns its stdout when the agent should run; undefined when there is
+   * nothing to do (empty stdout) or the gate failed (reported).
+   */
+  private async runGate(row: ScheduleRow, timeout: number, due?: Due): Promise<string | undefined> {
+    const runId = this.store.startRun(row.id, row.channel, "", "gate");
+    const result = await runShell(row.gate!, row.cwd, Math.min(timeout, GATE_TIMEOUT_MIN), dueEnv(row, due));
+    if (result.timedOut || result.code !== 0) {
+      const why = result.timedOut ? "timed out" : `exit code ${result.code}`;
+      this.store.finishRun(runId, "failed", `gate ${why}`, tail(result.output));
+      const output = truncate(result.output.trim(), 3500);
+      await this.failed(row, `⏰ ❌ *${scheduleLabel(row)}* gate \`${truncate(row.gate!, 60)}\` ${why}${output ? `\n\n${output}` : ""}`);
+      return undefined;
+    }
+    const found = result.stdout.trim();
+    if (!found) {
+      this.store.finishRun(runId, "nothing", undefined, tail(result.output));
+      await this.succeeded(row.id);
+      return undefined;
+    }
+    this.store.finishRun(runId, "completed", undefined, tail(result.output));
+    return truncate(found, GATE_OUTPUT_MAX);
+  }
+
+  private async fireExec(row: ScheduleRow, timeout: number, due?: Due): Promise<void> {
     const runId = this.store.startRun(row.id, row.channel, "", "exec");
-    const result = await runShell(row.prompt, row.cwd, timeout);
+    const result = await runShell(row.prompt, row.cwd, timeout, dueEnv(row, due));
     const output = truncate(result.output.trim(), 3500);
     const head = `*${scheduleLabel(row)}* · \`${truncate(row.prompt, 60)}\``;
-    let text: string;
-    if (result.timedOut) text = `⏰ ⚠️ ${head} timed out after ${timeout} min${output ? `\n\n${output}` : ""}`;
-    else if (result.code === 0) text = `⏰ ✅ ${head}\n\n${output || "(no output)"}`;
-    else text = `⏰ ❌ ${head}${output ? `\n\n${output}` : ""}\n\nerror: exit code ${result.code}`;
-    const { ts } = await this.api.postMessage({ channel: row.channel, text });
-    this.store.setRunThread(runId, ts);
     const outcome = result.timedOut ? "aborted" : result.code === 0 ? "completed" : "failed";
-    this.store.finishRun(runId, outcome, outcome === "completed" ? undefined : `exit ${result.code}`);
+    let posted: { ts: string } | undefined;
+    if (outcome === "completed") {
+      posted = await this.api.postMessage({ channel: row.channel, text: `⏰ ✅ ${head}\n\n${output || "(no output)"}` });
+      await this.succeeded(row.id);
+    } else if (result.timedOut) posted = await this.failed(row, `⏰ ⚠️ ${head} timed out after ${timeout} min${output ? `\n\n${output}` : ""}`);
+    else posted = await this.failed(row, `⏰ ❌ ${head}${output ? `\n\n${output}` : ""}\n\nerror: exit code ${result.code}`);
+    if (posted) this.store.setRunThread(runId, posted.ts);
+    this.store.finishRun(runId, outcome, outcome === "completed" ? undefined : `exit ${result.code}`, tail(result.output));
   }
 
-  private async fireSilent(row: ScheduleRow, timeout: number): Promise<void> {
+  private async fireSilent(row: ScheduleRow, prompt: string, timeout: number): Promise<void> {
     const spec = { agent: row.agent, cwd: row.cwd, model: row.model ?? undefined, kind: "cron" as const };
     const runId = this.store.startRun(row.id, row.channel, "", row.agent);
-    const result = await runHeadless(this.manager, spec, row.prompt, timeout, { channel: row.channel, runId });
+    const result = await runHeadless(this.manager, spec, prompt, timeout, { channel: row.channel, runId });
     if (result.sessionId) this.store.setRunSession(runId, result.sessionId);
-    let text = result.answer === "NO_REPLY" ? "" : result.answer;
+    const answer = result.answer === "NO_REPLY" ? "" : result.answer;
+    let posted: { ts: string } | undefined;
     if (result.outcome !== "completed") {
-      text = `⏰ ❌ *${scheduleLabel(row)}* ${result.outcome}${result.error ? `: ${result.error}` : ""}${text ? `\n\n${text}` : ""}`;
+      posted = await this.failed(row, `⏰ ❌ *${scheduleLabel(row)}* ${result.outcome}${result.error ? `: ${result.error}` : ""}${answer ? `\n\n${answer}` : ""}`);
+    } else {
+      if (answer) posted = await this.api.postMessage({ channel: row.channel, text: truncate(answer, 39_000) });
+      await this.succeeded(row.id);
     }
-    if (text) {
-      const { ts } = await this.api.postMessage({ channel: row.channel, text: truncate(text, 39_000) });
-      this.store.setRunThread(runId, ts);
+    if (posted) {
+      this.store.setRunThread(runId, posted.ts);
       // Replying in the answer's thread continues the run's session.
+      // A wake set during the run (`bridge wake`) finds this thread through the run.
       if (result.sessionId) {
-        // A wake set during the run (`bridge wake`) finds this thread through the run.
-        this.store.upsertThread({ channel: row.channel, thread_ts: ts, agent: row.agent, session_id: result.sessionId, cwd: row.cwd, model: row.model, kind: "cron" });
+        this.store.upsertThread({ channel: row.channel, thread_ts: posted.ts, agent: row.agent, session_id: result.sessionId, cwd: row.cwd, model: row.model, kind: "cron" });
       }
     }
     this.store.finishRun(runId, result.outcome, result.error);
   }
 
-  private async fireStreamed(row: ScheduleRow, timeout: number): Promise<void> {
+  private async fireStreamed(row: ScheduleRow, prompt: string, timeout: number): Promise<void> {
     const header = `⏰ *${scheduleLabel(row)}* · #${row.id} · ${row.agent} · \`${row.cron}\`${row.tz ? ` (${row.tz})` : ""}`;
     let threadTs: string;
     if (row.mode === "continue" && row.thread_ts) {
@@ -265,12 +389,15 @@ export class Scheduler extends ScheduleTimer {
       if (row.mode === "continue") this.store.setScheduleThread(row.id, threadTs);
     }
     const isDm = row.channel.startsWith("D");
-    await this.runner.runOnce({
+    const result = await this.runner.runOnce({
       target: { channel: row.channel, threadTs, ...(isDm ? {} : { recipientUserId: row.created_by, teamId: this.options.teamId }) },
       spec: { agent: row.agent, cwd: row.cwd, model: row.model ?? undefined, kind: "cron" },
-      prompt: row.prompt,
+      prompt,
       timeoutMinutes: timeout,
       scheduleId: row.id,
     });
+    // The thread shows each run's outcome; only the streak is tracked here.
+    if (result.outcome === "completed") await this.succeeded(row.id);
+    else this.startFailing(row.id);
   }
 }
