@@ -28,6 +28,8 @@ export class SessionBinding {
   private watchdog: NodeJS.Timeout | undefined;
   exited = false;
   onExit: () => void = () => {};
+  /** A turn started (true) or ended (false: with the turn's outcome, or "exited" when the agent process went away). */
+  onTurn: (running: boolean, outcome?: string) => void = () => {};
 
   readonly session: AgentSession;
   private readonly api: SlackApi;
@@ -65,13 +67,16 @@ export class SessionBinding {
     switch (event.type) {
       case "turn_start":
         this.stallAborted = false;
+        this.onTurn(true);
         this.current();
         break;
       case "turn_end":
+        this.onTurn(false, event.outcome);
         this.endTurn({ outcome: event.outcome, error: event.error ?? (this.stallAborted && event.outcome === "aborted" ? "stopped by the stall watchdog" : undefined) });
         break;
       case "exited":
         this.exited = true;
+        this.onTurn(false, "exited");
         if (this.renderer) this.endTurn({ outcome: "failed", error: `agent process exited (${event.code})${event.reason ? `: ${event.reason}` : ""}` });
         this.onExit();
         break;

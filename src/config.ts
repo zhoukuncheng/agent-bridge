@@ -65,6 +65,11 @@ export interface Config {
   cronCatchUp: "run" | "notify" | "off";
   /** Only firings missed within this many hours count. */
   cronCatchUpHours: number;
+  /**
+   * A turn the bridge's restart cut off is resumed on start (the agent is told what happened)
+   * when it started within this many hours; older ones, or 0, only get a notice in their thread.
+   */
+  resumeInterruptedHours: number;
 }
 
 export function expandHome(path: string): string {
@@ -110,6 +115,7 @@ export const defaultConfig: Config = {
   backfillMinutes: 30,
   cronCatchUp: "run",
   cronCatchUpHours: 12,
+  resumeInterruptedHours: 6,
 };
 
 export function unknownKeys(raw: object): string[] {

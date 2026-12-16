@@ -1,7 +1,7 @@
 import type { AgentDriver, AgentSession, OpenOptions } from "../agents/types.ts";
 import type { SlackApi } from "../slack/api.ts";
 import type { DisplayMode, RenderOptions, ThreadTarget } from "../slack/render.ts";
-import type { Store, ThreadKind } from "../store.ts";
+import type { Store, ThreadKind, ThreadRow } from "../store.ts";
 import { SessionBinding, type StallOptions } from "./binding.ts";
 import type { WakeTarget } from "./wakes.ts";
 
@@ -31,6 +31,15 @@ const keyOf = (channel: string, threadTs: string) => `${channel}:${threadTs}`;
 /** Every live session is running a turn, so none can make room for another; try again later. */
 export class SessionsBusy extends Error {}
 
+/** Where a stored thread's output goes; channel streams need the recipient. */
+export function storedTarget(thread: ThreadRow, ownerUserId: string, teamId?: string): ThreadTarget {
+  if (thread.channel.startsWith("D")) return { channel: thread.channel, threadTs: thread.thread_ts };
+  return { channel: thread.channel, threadTs: thread.thread_ts, recipientUserId: thread.started_by ?? ownerUserId, ...(teamId ? { teamId } : {}) };
+}
+
+/** The spec a stored thread's session runs with (getOrOpen reads it from the store anyway). */
+export const storedSpec = (thread: ThreadRow): SessionSpec => ({ agent: thread.agent, cwd: thread.cwd, model: thread.model ?? undefined, kind: thread.kind });
+
 /**
  * Owns live agent sessions, one per Slack thread. A session idle past `idleMinutes`
  * is disposed; the next message in its thread resumes it from the stored session id.
@@ -39,6 +48,8 @@ export class SessionManager {
   private live = new Map<string, SessionBinding>();
   private opening = new Map<string, Promise<SessionBinding>>();
   private reaper: NodeJS.Timeout | undefined;
+  /** Set when the bridge is shutting down: agents exiting now are cut off, not finished. */
+  stopping = false;
 
   private readonly drivers: Record<string, AgentDriver>;
   private readonly store: Store;
@@ -111,6 +122,12 @@ export class SessionManager {
       binding.onExit = () => {
         if (this.live.get(key) === binding) this.live.delete(key);
       };
+      // Left set when the bridge stops mid-turn, so the next start can pick the turn up again;
+      // a turn that completes while the bridge is stopping is done.
+      binding.onTurn = (running, outcome) => {
+        if (!running && this.stopping && outcome !== "completed") return;
+        this.store.setThreadTurn(target.channel, target.threadTs, running ? Date.now() : null);
+      };
       this.live.set(key, binding);
       this.store.upsertThread({
         channel: target.channel,
@@ -177,6 +194,8 @@ export class SessionManager {
     const key = keyOf(channel, threadTs);
     const had = this.live.has(key);
     await this.close(key);
+    // Released on purpose: a turn it cut off is not picked up after a restart.
+    this.store.setThreadTurn(channel, threadTs, null);
     return had;
   }
 
@@ -188,6 +207,7 @@ export class SessionManager {
   }
 
   async shutdown(): Promise<void> {
+    this.stopping = true;
     if (this.reaper) clearInterval(this.reaper);
     await Promise.all([...this.live.keys()].map((key) => this.close(key)));
   }

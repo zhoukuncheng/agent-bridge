@@ -16,6 +16,8 @@ export interface SchedulerOptions {
 
 export type NewSchedule = Omit<NewScheduleRow, "created_by"> & { createdBy: string };
 
+const signature = (row: ScheduleRow) => `${row.cron}\u0000${row.tz ?? ""}`;
+
 export const scheduleLabel = (row: ScheduleRow) => row.name || truncate(row.prompt.replace(/\s+/g, " "), 60);
 
 /**
@@ -25,11 +27,14 @@ export const scheduleLabel = (row: ScheduleRow) => row.name || truncate(row.prom
  * - agent, silent: nothing while it works, then only the final answer, as a new message
  *   whose thread continues the session (cc-connect's `silent`);
  * - exec: `sh -c` the command and post its output (cc-connect's `--exec`).
- * A firing is skipped while the previous one is still running. Firings missed while the
- * bridge was down are not replayed.
+ * A firing is skipped while the previous one is still running. Missed firings are handled by
+ * the catch-up policy at start. Edits to the schedules table are picked up within 30 s.
  */
 export abstract class ScheduleTimer {
   private jobs = new Map<number, Cron>();
+  /** What each armed job was armed with; reload() re-arms a schedule whose row changed. */
+  private armedAs = new Map<number, string>();
+  private reloader: NodeJS.Timeout | undefined;
   private running = new Set<number>();
   protected readonly store: Store;
   protected readonly api: Pick<SlackApi, "postMessage" | "openDm">;
@@ -46,9 +51,18 @@ export abstract class ScheduleTimer {
     const missed: { row: ScheduleRow; at: Date }[] = [];
     const policy = this.options.catchUp ?? "off";
     const windowMs = (this.options.catchUpHours ?? 12) * 3_600_000;
+    this.reloader = setInterval(() => this.reload(), 30_000);
+    this.reloader.unref();
     for (const row of this.store.listSchedules()) {
       if (!row.enabled) continue;
-      this.arm(row);
+      try {
+        this.arm(row);
+      } catch (err) {
+        // A row edited in the database by hand must not keep the bridge (or the other schedules) from starting.
+        this.armedAs.set(row.id, signature(row));
+        console.error(`schedule ${row.id}: invalid cron ${row.cron}`, err);
+        continue;
+      }
       if (policy === "off") continue;
       const probe = new Cron(row.cron, { paused: true, ...(row.tz ? { timezone: row.tz } : {}) });
       const previous = probe.previousRuns(1, now)[0];
@@ -85,8 +99,34 @@ export abstract class ScheduleTimer {
   }
 
   stop(): void {
+    if (this.reloader) clearInterval(this.reloader);
     for (const job of this.jobs.values()) job.stop();
     this.jobs.clear();
+    this.armedAs.clear();
+  }
+
+  /**
+   * Matches the armed jobs to the schedules table, so a schedule added, removed, paused or
+   * re-timed by editing the database takes effect without a restart. Runs every 30 s.
+   */
+  reload(): void {
+    const rows = this.store.listSchedules();
+    const wanted = new Set<number>();
+    for (const row of rows) {
+      if (!row.enabled) continue;
+      wanted.add(row.id);
+      if (this.armedAs.get(row.id) === signature(row)) continue;
+      try {
+        this.arm(row);
+        console.log(`schedule ${row.id}: armed \`${row.cron}\`${row.tz ? ` (${row.tz})` : ""} from the database`);
+      } catch (err) {
+        // Recorded as armed so an invalid row is reported once, not every 30 s.
+        this.disarm(row.id);
+        this.armedAs.set(row.id, signature(row));
+        console.error(`schedule ${row.id}: invalid cron ${row.cron}`, err);
+      }
+    }
+    for (const id of [...this.jobs.keys()]) if (!wanted.has(id)) this.disarm(id);
   }
 
   /** Throws when the expression or timezone is invalid. */
@@ -131,11 +171,13 @@ export abstract class ScheduleTimer {
       void this.fire(row.id).catch((err) => this.reportFailure(row.id, err));
     });
     this.jobs.set(row.id, job);
+    this.armedAs.set(row.id, signature(row));
   }
 
   private disarm(id: number): void {
     this.jobs.get(id)?.stop();
     this.jobs.delete(id);
+    this.armedAs.delete(id);
   }
 
   /** Runs a schedule now. Returns false when it was skipped because a run is in progress. */

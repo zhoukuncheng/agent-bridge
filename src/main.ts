@@ -2,6 +2,7 @@ import { WebClient } from "@slack/web-api";
 import { agentWarnings, createBridge, createDrivers } from "./bridge.ts";
 import { expandHome, loadConfig } from "./config.ts";
 import { pruneAttachments } from "./core/attachments.ts";
+import { recoverInterrupted } from "./core/recovery.ts";
 import { WebSlackApi } from "./slack/api.ts";
 import { createSlackApp } from "./slack/app.ts";
 
@@ -55,6 +56,9 @@ const timers = [
 pruneAttachments(expandHome(config.filesDir), config.fileRetentionDays);
 
 bridge.manager.start();
+// Before anything else can start a turn or a run here, so all it finds was cut off by the last stop.
+const recovered = await recoverInterrupted({ store, api: bridge.api, manager: bridge.manager, config, teamId: auth.team_id });
+if (recovered.resumed || recovered.reported) console.log(`recovery: resumed ${recovered.resumed} interrupted turn(s), reported ${recovered.reported}`);
 void bridge.scheduler.start();
 bridge.waker.start();
 await app.start();
@@ -70,6 +74,8 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (stopping) return;
     stopping = true;
+    // Agents that exit from here on were cut off, so their turns are picked up after the restart.
+    bridge.manager.stopping = true;
     console.log(`${signal}: shutting down`);
     for (const t of timers) clearInterval(t);
     void (async () => {

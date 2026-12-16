@@ -294,3 +294,91 @@ test("bridge wake list/cancel only take their exact forms; other notes starting 
   run("wake", "cancel", "1");
   assert.doesNotMatch(run("wake", "list"), /list the open PRs/);
 });
+
+test("a turn cut off by a restart is resumed in its thread; old ones are only reported", async () => {
+  const { recoverInterrupted } = await import("../src/core/recovery.ts");
+  const { bridge, slack, drivers, config } = setup();
+  const root = { channel: "C1", channelType: "channel", user: OWNER, text: `<@${BOT}> HANG long job`, ts: "1800000000.000300" };
+  await bridge.router.handle(root);
+  await waitFor(() => bridge.store.getThread("C1", root.ts)?.turn_started_at != null);
+  // The bridge stops mid-turn: the turn stays recorded as running.
+  bridge.manager.stopping = true;
+  await bridge.manager.release("C1", root.ts).catch(() => {});
+  bridge.store.setThreadTurn("C1", root.ts, Date.now() - 60_000);
+  bridge.manager.stopping = false;
+  // An old one, and a silent run that never ended.
+  bridge.store.upsertThread({ channel: "C2", thread_ts: "1.0", agent: "claude", session_id: "old", cwd: tmpdir(), model: null, kind: "chat" });
+  bridge.store.setThreadTurn("C2", "1.0", Date.now() - 10 * 3_600_000);
+  const sched = bridge.scheduler.add({ cron: "0 0 1 1 *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "x", mode: "fresh", silent: true, createdBy: OWNER, name: "nightly" });
+  const run = bridge.store.startRun(sched.id, "C1", "", "claude");
+
+  const result = await recoverInterrupted({ store: bridge.store, api: bridge.api, manager: bridge.manager, config });
+  assert.deepEqual(result, { resumed: 1, reported: 2 });
+  const resumed = drivers.claude.sessions.at(-1)!;
+  assert.equal(resumed.resumedFrom, "claude-session-1");
+  assert.match(resumed.inputs[0]!, /The bridge restarted while you were working on your previous turn/);
+  assert.ok(slack.posts(root.ts).some((p) => p.text.includes("asking the agent to pick it up")));
+  assert.ok(slack.posts("1.0").some((p) => p.text.includes("reply to continue")));
+  assert.equal(drivers.claude.sessions.filter((s) => s.resumedFrom === "old").length, 0);
+  assert.ok(slack.posts().some((p) => p.channel === "DOWNER" && p.text.includes("*nightly*: its run started")));
+  assert.equal(bridge.store.getRun(run)!.outcome, "aborted");
+  // The resumed turn runs (and is recorded) as usual; nothing else is left marked.
+  await waitFor(() => bridge.store.interruptedThreads().length === 0);
+});
+
+test("a turn that ends, or a thread released on purpose, is not resumed after a restart", async () => {
+  const { bridge, msg } = (() => {
+    const s = setup();
+    let n = 400;
+    return { ...s, msg: (text: string) => ({ channel: "C1", channelType: "channel", user: OWNER, text, ts: `1800000000.000${n++}` }) };
+  })();
+  const done = msg(`<@${BOT}> quick`);
+  await bridge.router.handle(done);
+  await waitFor(() => bridge.store.getThread("C1", done.ts) !== undefined && bridge.store.getThread("C1", done.ts)!.turn_started_at === null && bridge.store.getThread("C1", done.ts)!.last_active > 0);
+  const hung = msg(`<@${BOT}> HANG`);
+  await bridge.router.handle(hung);
+  await waitFor(() => bridge.store.getThread("C1", hung.ts)?.turn_started_at != null);
+  await bridge.manager.release("C1", hung.ts);
+  assert.equal(bridge.store.interruptedThreads().length, 0);
+});
+
+test("schedules edited in the database are re-armed without a restart", async () => {
+  const { bridge } = setup();
+  const row = bridge.scheduler.add({ cron: "0 9 * * *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "x", mode: "fresh", createdBy: OWNER });
+  const before = bridge.scheduler.nextRun(row.id)!;
+  bridge.store.db.prepare("UPDATE schedules SET cron = '30 7 * * *' WHERE id = ?").run(row.id);
+  bridge.scheduler.reload();
+  const after = bridge.scheduler.nextRun(row.id)!;
+  assert.notEqual(after.getTime(), before.getTime());
+  assert.equal(after.getMinutes(), 30);
+  const added = bridge.store.addSchedule({ cron: "0 12 * * *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "y", mode: "fresh", created_by: OWNER });
+  bridge.store.setScheduleEnabled(row.id, false);
+  bridge.scheduler.reload();
+  assert.equal(bridge.scheduler.nextRun(row.id), null);
+  assert.ok(bridge.scheduler.nextRun(added.id));
+  bridge.store.deleteSchedule(added.id);
+  bridge.scheduler.reload();
+  assert.equal(bridge.scheduler.nextRun(added.id), null);
+});
+
+test("an invalid cron edited into the database does not stop the other schedules from starting", async () => {
+  const { bridge } = setup();
+  const bad = bridge.store.addSchedule({ cron: "0 9 * * *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "x", mode: "fresh", created_by: OWNER });
+  const good = bridge.store.addSchedule({ cron: "0 10 * * *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "y", mode: "fresh", created_by: OWNER });
+  bridge.store.db.prepare("UPDATE schedules SET cron = 'not a cron' WHERE id = ?").run(bad.id);
+  await bridge.scheduler.start();
+  assert.equal(bridge.scheduler.nextRun(bad.id), null);
+  assert.ok(bridge.scheduler.nextRun(good.id));
+  bridge.scheduler.stop();
+});
+
+test("a turn that completes while the bridge is stopping is not resumed after the restart", async () => {
+  const { bridge, slack } = setup();
+  const root = { channel: "C1", channelType: "channel", user: OWNER, text: `<@${BOT}> quick`, ts: "1800000000.000800" };
+  bridge.manager.stopping = true;
+  await bridge.router.handle(root);
+  await waitFor(() => slack.calls.some((c) => c.method === "stopStream"));
+  await waitFor(() => bridge.store.getThread("C1", root.ts)?.last_active !== undefined);
+  assert.equal(bridge.store.getThread("C1", root.ts)!.turn_started_at, null);
+  bridge.manager.stopping = false;
+});
