@@ -313,7 +313,7 @@ test("a turn cut off by a restart is resumed in its thread; old ones are only re
   const run = bridge.store.startRun(sched.id, "C1", "", "claude");
 
   const result = await recoverInterrupted({ store: bridge.store, api: bridge.api, manager: bridge.manager, config });
-  assert.deepEqual(result, { resumed: 1, reported: 2 });
+  assert.deepEqual({ ...result, cancel: undefined }, { resumed: 1, reported: 2, waiting: 0, cancel: undefined });
   const resumed = drivers.claude.sessions.at(-1)!;
   assert.equal(resumed.resumedFrom, "claude-session-1");
   assert.match(resumed.inputs[0]!, /The bridge restarted while you were working on your previous turn/);
@@ -453,4 +453,83 @@ test("a failure whose notice could not be posted does not start the quiet streak
   await bridge.scheduler.fire(row.id);
   assert.equal(slack.posts().filter((p) => p.channel === "C1" && p.text.includes("exit code 5")).length, 1);
   assert.ok(bridge.store.getSchedule(row.id)!.failing_since);
+});
+
+test("two sessions opening at once do not go past maxLiveSessions", async () => {
+  const { bridge, drivers } = setup({ maxLiveSessions: 1 });
+  const open = drivers.claude.open.bind(drivers.claude);
+  drivers.claude.open = async (o) => {
+    await new Promise((r) => setTimeout(r, 20));
+    return open(o);
+  };
+  const a = bridge.manager.getOrOpen({ channel: "C1", threadTs: "1800000000.000901" }, { agent: "claude", cwd: tmpdir(), kind: "chat" });
+  const b = bridge.manager.getOrOpen({ channel: "C1", threadTs: "1800000000.000902" }, { agent: "claude", cwd: tmpdir(), kind: "chat" });
+  await Promise.allSettled([a, b]);
+  assert.ok(bridge.manager.liveCount() <= 1);
+});
+
+test("interrupted turns beyond maxLiveSessions wait for a free session instead of being dropped", async () => {
+  const { recoverInterrupted } = await import("../src/core/recovery.ts");
+  const { bridge, slack, drivers, config } = setup({ maxLiveSessions: 1 });
+  for (const ts of ["1.0", "2.0"]) {
+    bridge.store.upsertThread({ channel: "C1", thread_ts: ts, agent: "claude", session_id: `s-${ts}`, cwd: tmpdir(), model: null, kind: "chat" });
+    bridge.store.setThreadTurn("C1", ts, Date.now() - 60_000);
+  }
+  // The first resumed turn keeps its session busy.
+  const send = FakeSession.prototype.send;
+  FakeSession.prototype.send = function (text: string) {
+    return send.call(this, this.resumedFrom === "s-1.0" ? `HANG ${text}` : text);
+  };
+  try {
+    const result = await recoverInterrupted({ store: bridge.store, api: bridge.api, manager: bridge.manager, config, retryMs: 10, giveUpMs: 5_000 });
+    assert.equal(result.resumed, 1);
+    assert.equal(result.waiting, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(drivers.claude.sessions.filter((s) => s.resumedFrom === "s-2.0").length, 0);
+    await drivers.claude.sessions.find((s) => s.resumedFrom === "s-1.0")!.abort();
+    await waitFor(() => drivers.claude.sessions.some((s) => s.resumedFrom === "s-2.0"));
+    assert.ok(!slack.posts("2.0").some((p) => p.text.startsWith("⚠️ could not resume")));
+    result.cancel();
+  } finally {
+    FakeSession.prototype.send = send;
+  }
+});
+
+test("a message claimed before a crash, but never sent to a session, is handled again once at start", async () => {
+  const { redeliverClaimed } = await import("../src/core/recovery.ts");
+  const { bridge, drivers, config } = setup();
+  const msg = { channel: "DOWNER", channelType: "im", user: OWNER, text: "look at the flaky test", ts: "1800000000.000950" };
+  // The crash: claimed, never dispatched.
+  assert.ok(bridge.store.claimMessage(msg.channel, msg.ts, msg));
+  const done = { ...msg, ts: "1800000000.000951", text: "already answered" };
+  await bridge.router.handle(done);
+  await waitFor(() => drivers.claude.sessions[0]?.inputs.length === 1);
+  assert.equal(await redeliverClaimed({ store: bridge.store, router: bridge.router, config }), 1);
+  await waitFor(() => drivers.claude.sessions.some((s) => s.inputs.some((i) => i.includes("look at the flaky test"))));
+  assert.equal(drivers.claude.sessions.flatMap((s) => s.inputs).filter((i) => i.includes("already answered")).length, 1);
+  // Never twice, even if that one never got through either.
+  bridge.store.db.prepare("UPDATE handled SET dispatched_at = NULL, msg = ? WHERE ts = ?").run(JSON.stringify(msg), msg.ts);
+  assert.equal(await redeliverClaimed({ store: bridge.store, router: bridge.router, config }), 0);
+});
+
+
+test("the router keeps a claimed message until it reaches the session", async () => {
+  const { bridge, drivers } = setup();
+  const open = drivers.claude.open.bind(drivers.claude);
+  let release!: () => void;
+  const opened = new Promise<void>((r) => (release = r));
+  drivers.claude.open = async (o) => {
+    await opened;
+    return open(o);
+  };
+  const msg = { channel: "DOWNER", channelType: "im", user: OWNER, text: "slow to open", ts: "1800000000.000960" };
+  const handling = bridge.router.handle(msg);
+  await waitFor(() => bridge.store.isClaimed(msg.channel, msg.ts));
+  const row = () => bridge.store.db.prepare("SELECT msg, dispatched_at FROM handled WHERE ts = ?").get(msg.ts) as { msg: string | null; dispatched_at: number | null };
+  assert.equal(JSON.parse(row().msg!).text, "slow to open");
+  assert.equal(row().dispatched_at, null);
+  release();
+  await handling;
+  assert.equal(row().msg, null);
+  assert.ok(row().dispatched_at);
 });
