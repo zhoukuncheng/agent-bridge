@@ -122,6 +122,7 @@ export class Store {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS handled (channel TEXT NOT NULL, ts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, ts));
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS backfill_cursor (channel TEXT PRIMARY KEY, ts TEXT NOT NULL);
     `);
   }
 
@@ -136,6 +137,15 @@ export class Store {
 
   pruneHandled(olderThanMs: number): void {
     this.db.prepare("DELETE FROM handled WHERE at < ?").run(Date.now() - olderThanMs);
+  }
+
+  /** The newest message ts a channel backfill has looked at; the next one starts after it. */
+  getBackfillCursor(channel: string): string | undefined {
+    return (this.db.prepare("SELECT ts FROM backfill_cursor WHERE channel = ?").get(channel) as { ts: string } | undefined)?.ts;
+  }
+
+  setBackfillCursor(channel: string, ts: string): void {
+    this.db.prepare("INSERT INTO backfill_cursor (channel, ts) VALUES (?, ?) ON CONFLICT (channel) DO UPDATE SET ts = excluded.ts").run(channel, ts);
   }
 
   getMeta(key: string): string | undefined {

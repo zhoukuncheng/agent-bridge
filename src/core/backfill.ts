@@ -1,5 +1,5 @@
 import type { Config } from "../config.ts";
-import type { ReplyMessage, SlackApi } from "../slack/api.ts";
+import type { Conversation, ReplyMessage, SlackApi } from "../slack/api.ts";
 import type { Store } from "../store.ts";
 import type { InboundMessage, Router } from "./router.ts";
 
@@ -9,12 +9,21 @@ const handledSubtypes = new Set([undefined, "file_share", "thread_broadcast"]);
 const MISSED_AFTER_MS = 10_000;
 /** At most one "no live events" notice to the owner per this interval. */
 const NOTICE_EVERY_MS = 6 * 3_600_000;
+/** The bot's channel list is looked up again after this long. */
+const CHANNELS_TTL_MS = 15 * 60_000;
+/** A reply in a thread whose first message is older than this is not found by the channel scan. */
+const THREAD_LOOKBACK_MS = 3 * 3_600_000;
+
+const maxTs = (a: string, b: string) => (Number(b) > Number(a) ? b : a);
+const tsOf = (ms: number) => (ms / 1000).toFixed(6);
 
 /**
  * Socket Mode can drop events (across reconnects, or while the bridge is down). This looks
- * back over the owner's DM and the bridge's recently active threads and routes any message
- * that was never handled. The router's persistent claim keeps everything handled once.
- * Mentions in channel messages outside the bridge's threads are not covered.
+ * back over the owner's DM, the bridge's recently active threads and every channel the bot is
+ * in, and routes any message that was never handled. The router's persistent claim keeps
+ * everything handled once. Each channel's scan starts after the newest message the last
+ * finished scan of it saw (`backfill_cursor`), so a scan that failed leaves no gap.
+ * A reply in a thread whose first message is more than THREAD_LOOKBACK_MS old is not seen.
  *
  * It also notices when Slack stops pushing events while the socket stays connected (the app's
  * event subscriptions changed, say): an owner DM it finds unclaimed long after it was sent
@@ -22,6 +31,7 @@ const NOTICE_EVERY_MS = 6 * 3_600_000;
  */
 export class Backfill {
   private dm: string | undefined;
+  private channels: { at: number; list: Conversation[] } | undefined;
   private running = false;
   private noticeAt = 0;
   /** Set when DMs arrive only through backfill; cleared by the next live event. */
@@ -49,7 +59,7 @@ export class Backfill {
 
   /**
    * Routes unhandled messages newer than `sinceMs`; returns how many were looked at.
-   * `dmOnly` skips the thread scan (the cheap check run often while degraded).
+   * `dmOnly` skips the thread and channel scans (the cheap check run often while degraded).
    */
   async run(sinceMs: number, opts: { dmOnly?: boolean } = {}): Promise<number> {
     if (this.running) return 0;
@@ -79,17 +89,76 @@ export class Backfill {
             if (msg) found.push({ ...msg, threadTs: thread.thread_ts });
           }
         }
+        found.push(...(await this.scanChannels(sinceMs)));
       }
       if (missed && !this.degraded) await this.markDegraded(missed);
-      found.sort((a, b) => Number(a.ts) - Number(b.ts));
-      for (const msg of found) await router.handle(msg);
-      return found.length;
+      // A reply in one of the bridge's threads is found by both scans.
+      const unique = [...new Map(found.map((m) => [`${m.channel}:${m.ts}`, m])).values()];
+      unique.sort((a, b) => Number(a.ts) - Number(b.ts));
+      for (const msg of unique) await router.handle(msg);
+      return unique.length;
     } catch (err) {
       console.warn("backfill failed", err);
       return found.length;
     } finally {
       this.running = false;
     }
+  }
+
+  /** Bot member channels to scan: not the owner DM (scanned above), and DMs only with allowed users. */
+  private async memberChannels(): Promise<Conversation[]> {
+    if (!this.channels || Date.now() - this.channels.at > CHANNELS_TTL_MS) {
+      this.channels = { at: Date.now(), list: await this.deps.api.conversations() };
+    }
+    const { allowUsers, allowChannels } = this.deps.config;
+    return this.channels.list.filter((c) => {
+      if (c.id === this.dm) return false;
+      if (c.kind === "im") return Boolean(c.user && allowUsers.includes(c.user));
+      return !allowChannels.length || allowChannels.includes(c.id);
+    });
+  }
+
+  /**
+   * New messages in every member channel since its cursor (never before the configured
+   * backfill window), and new replies in its recent threads. Advances each cursor once read.
+   */
+  private async scanChannels(sinceMs: number): Promise<InboundMessage[]> {
+    const { api, store, config } = this.deps;
+    const floor = tsOf(Date.now() - config.backfillMinutes * 60_000);
+    const found: InboundMessage[] = [];
+    let channels: Conversation[];
+    try {
+      channels = await this.memberChannels();
+    } catch (err) {
+      console.warn("backfill: could not list the bot's channels", err);
+      return found;
+    }
+    for (const c of channels) {
+      const start = maxTs(store.getBackfillCursor(c.id) ?? tsOf(sinceMs), floor);
+      const channelType = c.kind === "im" ? "im" : c.kind;
+      try {
+        let newest = start;
+        const history = await api.history(c.id, tsOf(Math.min(Number(start) * 1000, Date.now() - THREAD_LOOKBACK_MS)));
+        for (const m of history) {
+          if (Number(m.ts) > Number(start)) {
+            newest = maxTs(newest, m.ts);
+            const msg = this.toInbound(m, c.id, channelType);
+            if (msg) found.push(msg);
+          }
+          if (!m.latest_reply || Number(m.latest_reply) <= Number(start)) continue;
+          for (const r of await api.replies(c.id, m.ts)) {
+            if (r.ts === m.ts || Number(r.ts) <= Number(start)) continue;
+            newest = maxTs(newest, r.ts);
+            const msg = this.toInbound(r, c.id, channelType);
+            if (msg) found.push({ ...msg, threadTs: m.ts });
+          }
+        }
+        store.setBackfillCursor(c.id, newest);
+      } catch (err) {
+        console.warn(`backfill: channel ${c.id} skipped`, err);
+      }
+    }
+    return found;
   }
 
   private async markDegraded(missed: number): Promise<void> {

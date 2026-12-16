@@ -95,4 +95,7 @@ export class RedactingSlackApi implements SlackApi {
   downloadFile(file: SlackFile, dest: string, maxBytes: number) {
     return this.inner.downloadFile(file, dest, maxBytes);
   }
+  conversations() {
+    return this.inner.conversations();
+  }
 }

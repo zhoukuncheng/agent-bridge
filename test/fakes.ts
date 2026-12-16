@@ -1,5 +1,5 @@
 import { Emitter, type AgentDriver, type AgentEvent, type AgentSession, type OpenOptions, type SendResult } from "../src/agents/types.ts";
-import type { ReplyMessage, SlackApi, SlackFile, StreamChunk } from "../src/slack/api.ts";
+import type { Conversation, ReplyMessage, SlackApi, SlackFile, StreamChunk } from "../src/slack/api.ts";
 
 export type SlackCall =
   | { method: "postMessage"; channel: string; thread_ts?: string; text: string; ts: string }
@@ -51,8 +51,14 @@ export class FakeSlack implements SlackApi {
     return this.threads.get(ts) ?? [];
   }
   channelHistory = new Map<string, ReplyMessage[]>();
+  historyCalls: { channel: string; oldestTs: string }[] = [];
   async history(channel: string, oldestTs: string): Promise<ReplyMessage[]> {
+    this.historyCalls.push({ channel, oldestTs });
     return (this.channelHistory.get(channel) ?? []).filter((m) => Number(m.ts) > Number(oldestTs));
+  }
+  memberOf: Conversation[] = [];
+  async conversations(): Promise<Conversation[]> {
+    return this.memberOf;
   }
   downloads: { file: SlackFile; dest: string }[] = [];
   async downloadFile(file: SlackFile, dest: string, maxBytes: number): Promise<number> {

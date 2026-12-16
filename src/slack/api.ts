@@ -24,6 +24,15 @@ export interface ReplyMessage {
   thread_ts?: string;
   subtype?: string;
   files?: SlackFile[];
+  /** On a thread's first message: the newest reply's ts. */
+  latest_reply?: string;
+}
+
+export interface Conversation {
+  id: string;
+  kind: "im" | "mpim" | "channel" | "group";
+  /** For a DM: the other person. */
+  user?: string;
 }
 
 /** Accepts only https URLs on slack.com hosts. */
@@ -44,6 +53,7 @@ const toReply = (m: Record<string, any>): ReplyMessage => ({
   thread_ts: m.thread_ts,
   subtype: m.subtype,
   files: m.files,
+  latest_reply: m.latest_reply,
 });
 
 /** The slice of the Slack Web API the bridge uses; tests substitute a recorder. */
@@ -61,6 +71,8 @@ export interface SlackApi {
   history(channel: string, oldestTs: string): Promise<ReplyMessage[]>;
   /** Downloads a private file with the bot token; returns its size. Throws above maxBytes. */
   downloadFile(file: SlackFile, dest: string, maxBytes: number): Promise<number>;
+  /** Every channel, group, DM and group DM the bot is a member of. */
+  conversations(): Promise<Conversation[]>;
 }
 
 export class WebSlackApi implements SlackApi {
@@ -133,6 +145,21 @@ export class WebSlackApi implements SlackApi {
       cursor = page.response_metadata?.next_cursor || undefined;
     } while (cursor);
     return messages.sort((a, b) => Number(a.ts) - Number(b.ts));
+  }
+
+  async conversations(): Promise<Conversation[]> {
+    const out: Conversation[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.client.users.conversations({ types: "public_channel,private_channel,mpim,im", exclude_archived: true, limit: 200, cursor });
+      for (const c of page.channels ?? []) {
+        if (!c.id) continue;
+        const kind = c.is_im ? "im" : c.is_mpim ? "mpim" : c.is_private ? "group" : "channel";
+        out.push({ id: c.id, kind, ...(c.user ? { user: c.user } : {}) });
+      }
+      cursor = page.response_metadata?.next_cursor || undefined;
+    } while (cursor);
+    return out;
   }
 
   async downloadFile(file: SlackFile, dest: string, maxBytes: number): Promise<number> {
