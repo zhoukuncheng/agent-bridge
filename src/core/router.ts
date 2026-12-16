@@ -69,7 +69,8 @@ export class Router {
     void work.finally(() => this.background.delete(work));
   }
 
-  async handle(msg: InboundMessage): Promise<void> {
+  /** `redelivery`: a message claimed before a crash, handled again at start (its claim stands). */
+  async handle(msg: InboundMessage, options: { redelivery?: boolean } = {}): Promise<void> {
     const { config, manager, botUserId } = this.deps;
     const trusted = config.allowUsers.includes(msg.user);
     if (!trusted && config.ownerOnly) return;
@@ -84,7 +85,19 @@ export class Router {
     // After !stop, people can keep talking in the thread without the agent answering every message.
     if (owned && !isDm && !mentioned && !text.trim().startsWith("!") && this.deps.store.getThread(msg.channel, msg.threadTs!)?.mention_only) return;
     // Persistent: a message is handled once across live events, backfill and restarts.
-    if (!this.deps.store.claimMessage(msg.channel, msg.ts)) return;
+    if (!options.redelivery && !this.deps.store.claimMessage(msg.channel, msg.ts, msg)) return;
+    try {
+      await this.dispatch(msg, { isDm, inThread, mentioned, owned, trusted, text });
+    } finally {
+      this.deps.store.markDispatched(msg.channel, msg.ts);
+    }
+  }
+
+  private async dispatch(
+    msg: InboundMessage,
+    { isDm, inThread, mentioned, owned, trusted, text }: { isDm: boolean; inThread: boolean; mentioned: boolean; owned: boolean; trusted: boolean; text: string },
+  ): Promise<void> {
+    const { config, manager } = this.deps;
     // A plain reply in a thread other people write in may be meant for them, not the agent.
     if (owned && !isDm && !mentioned && !text.trim().startsWith("!") && !(await this.forAgent(msg))) return;
 
@@ -326,6 +339,8 @@ export class Router {
     }
     this.deps.store.touchThread(target.channel, target.threadTs);
     const landed = await binding.send(input);
+    // From here the turn itself is what a restart recovers, not the message.
+    this.deps.store.markDispatched(msg.channel, msg.ts);
     if (landed === "steered") await this.reply(target.channel, target.threadTs, "↪️ added to the running turn");
     if (landed === "queued") await this.reply(target.channel, target.threadTs, "⏳ queued; it runs after the current turn");
   }

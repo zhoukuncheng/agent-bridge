@@ -186,11 +186,37 @@ export class Store {
     const runColumns = new Set((this.db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map((c) => c.name));
     if (!runColumns.has("session_id")) this.db.exec("ALTER TABLE runs ADD COLUMN session_id TEXT");
     if (!runColumns.has("output")) this.db.exec("ALTER TABLE runs ADD COLUMN output TEXT");
+    const handledColumns = new Set((this.db.prepare("PRAGMA table_info(handled)").all() as { name: string }[]).map((c) => c.name));
+    for (const [name, type] of [["msg", "TEXT"], ["dispatched_at", "INTEGER"], ["redelivered", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+      if (!handledColumns.has(name)) this.db.exec(`ALTER TABLE handled ADD COLUMN ${name} ${type}`);
+    }
   }
 
-  /** Claims a Slack message for handling; false when it was already handled (live event, backfill or before a restart). */
-  claimMessage(channel: string, ts: string): boolean {
-    return this.db.prepare("INSERT OR IGNORE INTO handled (channel, ts, at) VALUES (?, ?, ?)").run(channel, ts, Date.now()).changes > 0;
+  /**
+   * Claims a Slack message for handling; false when it was already handled (live event, backfill
+   * or before a restart). With `msg`, the message is kept until markDispatched, so one that a
+   * crash caught between the two can be handled again on the next start.
+   */
+  claimMessage(channel: string, ts: string, msg?: unknown): boolean {
+    return this.db.prepare("INSERT OR IGNORE INTO handled (channel, ts, at, msg) VALUES (?, ?, ?, ?)").run(channel, ts, Date.now(), msg === undefined ? null : JSON.stringify(msg)).changes > 0;
+  }
+
+  /** The claimed message reached a session (or needed none); its text is no longer kept. */
+  markDispatched(channel: string, ts: string): void {
+    this.db.prepare("UPDATE handled SET dispatched_at = ?, msg = NULL WHERE channel = ? AND ts = ? AND dispatched_at IS NULL").run(Date.now(), channel, ts);
+  }
+
+  /**
+   * Messages claimed since `since` that never reached a session, oldest first. Each is returned
+   * once: a message that makes the bridge crash again is not retried on every start.
+   */
+  takeUndispatched<T>(since: number): T[] {
+    const rows = this.db
+      .prepare("SELECT channel, ts, msg FROM handled WHERE msg IS NOT NULL AND dispatched_at IS NULL AND redelivered = 0 AND at >= ? ORDER BY at")
+      .all(since) as { channel: string; ts: string; msg: string }[];
+    const mark = this.db.prepare("UPDATE handled SET redelivered = 1 WHERE channel = ? AND ts = ?");
+    for (const r of rows) mark.run(r.channel, r.ts);
+    return rows.map((r) => JSON.parse(r.msg) as T);
   }
 
   isClaimed(channel: string, ts: string): boolean {

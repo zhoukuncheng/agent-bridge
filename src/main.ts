@@ -2,7 +2,7 @@ import { WebClient } from "@slack/web-api";
 import { agentWarnings, createBridge, createDrivers } from "./bridge.ts";
 import { expandHome, loadConfig } from "./config.ts";
 import { pruneAttachments } from "./core/attachments.ts";
-import { recoverInterrupted } from "./core/recovery.ts";
+import { recoverInterrupted, redeliverClaimed } from "./core/recovery.ts";
 import { WebSlackApi } from "./slack/api.ts";
 import { createSlackApp } from "./slack/app.ts";
 
@@ -59,7 +59,11 @@ pruneAttachments(expandHome(config.filesDir), config.fileRetentionDays);
 bridge.manager.start();
 // Before anything else can start a turn or a run here, so all it finds was cut off by the last stop.
 const recovered = await recoverInterrupted({ store, api: bridge.api, manager: bridge.manager, config, teamId: auth.team_id });
-if (recovered.resumed || recovered.reported) console.log(`recovery: resumed ${recovered.resumed} interrupted turn(s), reported ${recovered.reported}`);
+if (recovered.resumed || recovered.reported || recovered.waiting) {
+  console.log(`recovery: resumed ${recovered.resumed} interrupted turn(s), reported ${recovered.reported}, ${recovered.waiting} waiting for a free session`);
+}
+const redelivered = await redeliverClaimed({ store, router: bridge.router, config });
+if (redelivered) console.log(`recovery: handled ${redelivered} message(s) again that a stop had cut off`);
 void bridge.scheduler.start();
 bridge.waker.start();
 await app.start();

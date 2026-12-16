@@ -171,7 +171,8 @@ export class SessionManager {
 
   /** Evicts the least recently used idle session when at capacity. */
   private async makeRoom(): Promise<void> {
-    if (this.live.size < this.options.maxLiveSessions) return;
+    // Sessions still opening count too: two opens at once must not both take the last place.
+    if (this.live.size + this.opening.size < this.options.maxLiveSessions) return;
     const idle = [...this.live.entries()].filter(([, b]) => !b.session.busy()).sort((a, b) => a[1].lastActive - b[1].lastActive);
     const victim = idle[0];
     if (!victim) throw new SessionsBusy(`all ${this.live.size} live sessions are busy (maxLiveSessions=${this.options.maxLiveSessions}); try again later or !stop one`);
