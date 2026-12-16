@@ -8,6 +8,7 @@ import { expandHome, type Config } from "./config.ts";
 import { Backfill } from "./core/backfill.ts";
 import { SessionManager } from "./core/manager.ts";
 import { Router } from "./core/router.ts";
+import { HttpJudge, type ReplyJudge } from "./core/judge.ts";
 import { Runner } from "./core/runner.ts";
 import { binDir, Waker, wakeEnv, wakeSystemNote } from "./core/wakes.ts";
 import { Scheduler } from "./sched/scheduler.ts";
@@ -114,6 +115,7 @@ export function createBridge(opts: {
   renderOptions?: Partial<RenderOptions>;
   redactor?: Redactor;
   stallCheckMs?: number;
+  judge?: ReplyJudge;
 }): Bridge {
   const { config } = opts;
   // Everything the bridge posts goes through the redactor.
@@ -135,7 +137,8 @@ export function createBridge(opts: {
     catchUp: config.cronCatchUp,
     catchUpHours: config.cronCatchUpHours,
   });
-  const router = new Router({ config, store, api, manager, runner, scheduler, botUserId: opts.botUserId, teamId: opts.teamId });
+  const judge = opts.judge ?? (config.judge ? new HttpJudge(config.judge, process.env.JUDGE_API_KEY) : undefined);
+  const router = new Router({ config, store, api, manager, runner, scheduler, botUserId: opts.botUserId, teamId: opts.teamId, ...(judge ? { judge } : {}) });
   const backfill = new Backfill({ api, store, router, config, botUserId: opts.botUserId });
   const waker = new Waker({ store, api, manager, config, teamId: opts.teamId });
   return {

@@ -10,6 +10,7 @@ import { utcMinute } from "./when.ts";
 import { decodeSlackText, helpText, parseCommand, stripMention, type RunOptions } from "./commands.ts";
 import type { SessionManager, SessionSpec } from "./manager.ts";
 import type { Runner } from "./runner.ts";
+import type { JudgedMessage, ReplyJudge } from "./judge.ts";
 import type { SlackFile } from "../slack/api.ts";
 import { describeAttachments, saveAttachments } from "./attachments.ts";
 
@@ -39,7 +40,11 @@ export interface RouterDeps {
   scheduler: Scheduler;
   botUserId: string;
   teamId?: string;
+  judge?: ReplyJudge;
 }
+
+/** Thread messages the judge sees, at most (the newest, ending with the one judged). */
+const JUDGE_CONTEXT = 20;
 
 /** Commands a guest (not in allowUsers; only when ownerOnly is off) may use. */
 const guestCommands = new Set(["chat", "help", "stop", "error"]);
@@ -80,6 +85,8 @@ export class Router {
     if (owned && !isDm && !mentioned && !text.trim().startsWith("!") && this.deps.store.getThread(msg.channel, msg.threadTs!)?.mention_only) return;
     // Persistent: a message is handled once across live events, backfill and restarts.
     if (!this.deps.store.claimMessage(msg.channel, msg.ts)) return;
+    // A plain reply in a thread other people write in may be meant for them, not the agent.
+    if (owned && !isDm && !mentioned && !text.trim().startsWith("!") && !(await this.forAgent(msg))) return;
 
     const anchor = inThread ? msg.threadTs! : msg.ts;
     const target: ThreadTarget = {
@@ -180,6 +187,39 @@ export class Router {
     } catch (err) {
       console.error("handle failed", err);
       await this.reply(msg.channel, anchor, `⚠️ ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Whether a plain reply in one of the bridge's channel threads goes to the agent. Without a
+   * judge, or when only allowed users and the bot wrote in the thread, it does. Otherwise the
+   * judge decides; when it fails, the reply goes to the agent as before.
+   */
+  private async forAgent(msg: InboundMessage): Promise<boolean> {
+    const { judge, api, config, botUserId } = this.deps;
+    if (!judge) return true;
+    try {
+      const replies = await api.replies(msg.channel, msg.threadTs!);
+      const isMe = (m: { user?: string }) => m.user === botUserId;
+      const shared = replies.some((m) => !isMe(m) && (m.bot_id || (m.user && !config.allowUsers.includes(m.user))));
+      if (!shared) return true;
+      const upTo = replies.filter((m) => Number(m.ts) <= Number(msg.ts));
+      if (!upTo.some((m) => m.ts === msg.ts)) upTo.push({ ts: msg.ts, user: msg.user, text: msg.text });
+      const thread: JudgedMessage[] = [];
+      for (const m of upTo.slice(-JUDGE_CONTEXT)) {
+        const authorIs = isMe(m) ? "me" : m.bot_id || !m.user ? "bot" : config.allowUsers.includes(m.user) ? "owner" : "person";
+        const author = authorIs === "me" ? "the assistant (you)" : m.user ? await api.userName(m.user) : "a bot";
+        const text = decodeSlackText(m.text).slice(0, 1500);
+        thread.push({ author, authorIs, time: new Date(Number(m.ts) * 1000).toISOString().slice(0, 16) + "Z", text, ...(m.ts === msg.ts ? { new: true as const } : {}) });
+      }
+      const owner = await api.userName(config.ownerUserId);
+      const p = await judge.forAgent({ assistant: `an AI coding agent working for ${owner}, shown in the thread as "the assistant (you)"`, thread });
+      const yes = p >= judge.threshold;
+      console.log(`judge: ${msg.channel}:${msg.ts} for the agent p=${p.toFixed(2)} → ${yes ? "routed" : "left alone"}`);
+      return yes;
+    } catch (err) {
+      console.warn("judge failed; the reply goes to the agent", err);
+      return true;
     }
   }
 
@@ -321,6 +361,7 @@ export class Router {
         : "no session in this thread",
       `live sessions: ${this.deps.manager.liveCount()}/${this.deps.config.maxLiveSessions}`,
     ];
+    if (this.deps.judge && msg.channelType !== "im") lines.push("judge: on · once other people write here, a reply reaches the agent only when it looks meant for it; mention me to be sure");
     const wakes = this.deps.store.pendingWakes(wakeScope(msg.channel, anchor));
     if (wakes.length) lines.push(`pending wakes: ${wakes.map((w) => `#${w.id} at ${utcMinute(w.due_at)}`).join(", ")}`);
     await this.reply(msg.channel, anchor, lines.join("\n"));
