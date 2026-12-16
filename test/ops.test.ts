@@ -134,3 +134,37 @@ test("file_share messages carry their files", () => {
   const msg = toInbound({ subtype: "file_share", channel: "D1", user: OWNER, text: "", ts: "1.0", files: [{ id: "F1", name: "a.png" }, { id: "F2", mode: "tombstone" }] });
   assert.deepEqual(msg?.files, [{ id: "F1", name: "a.png" }]);
 });
+
+test("backfill finds missed mentions in any member channel and its threads, and resumes after the last scan", async () => {
+  const { bridge, slack, drivers } = setup();
+  slack.memberOf = [
+    { id: "C9", kind: "channel" },
+    { id: "DGUEST", kind: "im", user: "UGUEST" },
+  ];
+  const now = Date.now() / 1000;
+  const parent = (now - 600).toFixed(6);
+  slack.channelHistory.set("C9", [
+    { ts: parent, user: "UOTHER", text: "deploy is stuck", latest_reply: (now - 20).toFixed(6) },
+    { ts: (now - 30).toFixed(6), user: OWNER, text: `<@${BOT}> missed top-level mention` },
+    { ts: (now - 25).toFixed(6), user: OWNER, text: "chatter without a mention" },
+  ]);
+  slack.threads.set(parent, [
+    { ts: parent, user: "UOTHER", text: "deploy is stuck" },
+    { ts: (now - 20).toFixed(6), user: OWNER, text: `<@${BOT}> missed mention in a thread`, thread_ts: parent },
+  ]);
+  slack.channelHistory.set("DGUEST", [{ ts: (now - 10).toFixed(6), user: "UGUEST", text: "a guest DM" }]);
+
+  await bridge.backfill.run(Date.now() - 900_000);
+  await waitFor(() => drivers.claude.sessions.filter((s) => s.inputs.length).length === 2);
+  const inputs = drivers.claude.sessions.flatMap((s) => s.inputs);
+  assert.ok(inputs.some((i) => i.includes("missed top-level mention")));
+  assert.ok(inputs.some((i) => i.includes("missed mention in a thread") && i.includes("deploy is stuck")));
+  assert.ok(!inputs.some((i) => i.includes("chatter") || i.includes("guest DM")));
+  assert.ok(!slack.historyCalls.some((c) => c.channel === "DGUEST"));
+
+  // The next scan of C9 starts after the newest message it read.
+  slack.historyCalls = [];
+  await bridge.backfill.run(Date.now() - 60_000);
+  assert.equal(bridge.store.getBackfillCursor("C9"), (now - 20).toFixed(6));
+  assert.equal(drivers.claude.sessions.flatMap((s) => s.inputs).length, 2);
+});
