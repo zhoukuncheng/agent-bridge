@@ -187,4 +187,5 @@ export const helpText = [
   "• In a session thread: `!stop` interrupts the turn and, in a channel, stops answering replies that don't mention me · `!status` · `!release` frees the process (the next reply resumes) · `!verbose` / `!concise` switch how tool calls are shown.",
   "• 🔒 Sessions started in a thread with other people's messages are read-only. `!trust [prompt]` gives the agent full tools.",
   "• Attach files to a message and the agent gets them as local paths.",
+  '• The agent can come back by itself: `bridge wake --in 20m "check CI"` in its shell (or from a background job) wakes it in the thread. `!status` lists pending wakes.',
 ].join("\n");

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { scopeArgs } from "./memcap.ts";
-import { bridgeSecretEnv, Emitter, truncate, type AgentDriver, type AgentEvent, type AgentSession, type OpenOptions, type SendResult } from "./types.ts";
+import { agentPath, bridgeSecretEnv, Emitter, truncate, type AgentDriver, type AgentEvent, type AgentSession, type OpenOptions, type SendResult } from "./types.ts";
 
 // Minimal Agent Client Protocol client (https://agentclientprotocol.com) for agents
 // OAR does not cover, such as omp. One subprocess per session, JSON-RPC over stdio.
@@ -266,7 +266,7 @@ export class AcpDriver implements AgentDriver {
   }
 
   async open(options: OpenOptions): Promise<AgentSession> {
-    const env: NodeJS.ProcessEnv = { ...process.env, ...this.config.env };
+    const env: NodeJS.ProcessEnv = { ...process.env, ...this.config.env, ...options.env, ...agentPath(options.pathPrepend, this.config.env) };
     for (const name of bridgeSecretEnv) delete env[name];
     if (options.restricted) throw new Error(`${this.name} cannot run restricted sessions`);
     const [command, args] = this.config.memoryMax

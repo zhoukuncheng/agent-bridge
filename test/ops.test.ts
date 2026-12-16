@@ -168,3 +168,129 @@ test("backfill finds missed mentions in any member channel and its threads, and 
   assert.equal(bridge.store.getBackfillCursor("C9"), (now - 20).toFixed(6));
   assert.equal(drivers.claude.sessions.flatMap((s) => s.inputs).length, 2);
 });
+
+test("bridge wake: sessions get the command, and a due wake resumes the thread's session with its note", async () => {
+  const { bridge, slack, drivers } = setup();
+  const root = { channel: "C1", channelType: "channel", user: OWNER, text: `<@${BOT}> start`, ts: "1800000000.000100" };
+  await bridge.router.handle(root);
+  await waitFor(() => slack.calls.some((c) => c.method === "stopStream"));
+  const opened = drivers.claude.opens[0]!;
+  assert.equal(opened.env?.BRIDGE_CHANNEL, "C1");
+  assert.equal(opened.env?.BRIDGE_THREAD_TS, root.ts);
+  assert.match(opened.pathPrepend ?? "", /\/bin$/);
+  assert.match(opened.systemNote ?? "", /bridge wake/);
+  await bridge.manager.release("C1", root.ts);
+
+  const now = Date.now();
+  bridge.store.addWake({ channel: "C1", threadTs: root.ts, dueAt: now + 60_000, note: "not yet" });
+  const self = bridge.store.addWake({ channel: "C1", threadTs: root.ts, dueAt: now - 600_000, note: "check CI" }).row;
+  const job = bridge.store.addWake({ channel: "C1", threadTs: root.ts, dueAt: now - 1000, note: "3 findings", origin: "review-job" }).row;
+  assert.equal(await bridge.waker.poll(), 2);
+  const resumed = drivers.claude.sessions.at(-1)!;
+  assert.equal(resumed.resumedFrom, "claude-session-1");
+  await waitFor(() => resumed.inputs.length === 2);
+  assert.match(resumed.inputs[0]!, /You asked to be woken here: check CI/);
+  assert.match(resumed.inputs[0]!, /late by 10 min/);
+  assert.match(resumed.inputs[1]!, /`review-job`, a command on this computer, not from a person/);
+  assert.ok(slack.posts(root.ts).some((p) => p.text === `⏰ wake #${job.id} from \`review-job\`: 3 findings`));
+  assert.equal(bridge.store.getWake(self.id)!.state, "delivered");
+  assert.equal(bridge.store.pendingWakes(`C1:${root.ts}`).length, 1);
+  assert.equal(await bridge.waker.poll(), 0);
+});
+
+test("bridge wake from a silent run waits for the run, then continues its session in a thread", async () => {
+  const { bridge, slack, drivers } = setup();
+  const row = bridge.scheduler.add({ cron: "0 0 1 1 *", channel: "C1", agent: "claude", cwd: tmpdir(), prompt: "NOREPLY check", mode: "fresh", silent: true, createdBy: OWNER });
+  const pending = bridge.scheduler.fire(row.id);
+  await waitFor(() => drivers.claude.opens.length === 1);
+  const env = drivers.claude.opens[0]!.env!;
+  assert.ok(env.BRIDGE_RUN_ID && !env.BRIDGE_THREAD_TS);
+  const runId = Number(env.BRIDGE_RUN_ID);
+  bridge.store.addWake({ channel: "C1", runId, dueAt: Date.now() - 1, note: "look again" });
+  await pending;
+  assert.equal(await bridge.waker.poll(), 1);
+  const header = slack.posts().find((p) => p.text.startsWith(`⏰ wake for schedule #${row.id}`))!;
+  assert.ok(header && !header.thread_ts);
+  const thread = bridge.store.getThread("C1", header.ts)!;
+  assert.equal(thread.session_id, drivers.claude.sessions[0]!.id);
+  await waitFor(() => drivers.claude.sessions.at(-1)!.inputs.some((i) => i.includes("look again")));
+
+  // A run that has not ended keeps its wake pending.
+  const running = bridge.store.startRun(row.id, "C1", "", "claude");
+  bridge.store.addWake({ channel: "C1", runId: running, dueAt: Date.now() - 1, note: "later" });
+  assert.equal(await bridge.waker.poll(), 0);
+  assert.equal(bridge.store.pendingWakes(`C1:run-${running}`).length, 1);
+});
+
+test("restricted sessions get no bridge command", async () => {
+  const { bridge, drivers } = setup({ ownerOnly: false });
+  await bridge.router.handle({ channel: "C1", channelType: "channel", user: "UGUEST", text: `<@${BOT}> hi`, ts: "1800000000.000200" });
+  await waitFor(() => drivers.claude.opens.length === 1);
+  assert.equal(drivers.claude.opens[0]!.env, undefined);
+  assert.equal(drivers.claude.opens[0]!.systemNote, undefined);
+});
+
+test("a wake waits while every live session is busy", async () => {
+  const { bridge, slack, drivers } = setup({ maxLiveSessions: 1 });
+  const a = { channel: "C1", channelType: "channel", user: OWNER, text: `<@${BOT}> first`, ts: "1800000000.000500" };
+  await bridge.router.handle(a);
+  await waitFor(() => slack.calls.some((c) => c.method === "stopStream"));
+  await bridge.manager.release("C1", a.ts);
+  const b = { channel: "C1", channelType: "channel", user: OWNER, text: `<@${BOT}> HANG busy`, ts: "1800000000.000501" };
+  await bridge.router.handle(b);
+  await waitFor(() => drivers.claude.sessions.at(-1)!.running);
+  const wake = bridge.store.addWake({ channel: "C1", threadTs: a.ts, dueAt: Date.now() - 1, note: "later" }).row;
+  assert.equal(await bridge.waker.poll(), 0);
+  assert.equal(bridge.store.getWake(wake.id)!.state, "pending");
+  assert.ok(!slack.posts(a.ts).some((p) => p.text.startsWith("⏰ wake")));
+  await drivers.claude.sessions.at(-1)!.abort();
+  await waitFor(() => !drivers.claude.sessions.at(-1)!.running);
+  assert.equal(await bridge.waker.poll(), 1);
+});
+
+test("a wake key can be used again once its wake is done; a failed delivery is retried before it fails", async () => {
+  const { bridge, slack, drivers } = setup();
+  const root = { channel: "C1", channelType: "channel", user: OWNER, text: `<@${BOT}> start`, ts: "1800000000.000600" };
+  await bridge.router.handle(root);
+  await waitFor(() => slack.calls.some((c) => c.method === "stopStream"));
+  await bridge.manager.release("C1", root.ts);
+  const first = bridge.store.addWake({ channel: "C1", threadTs: root.ts, dueAt: Date.now() - 1, note: "ci", key: "ci-check" });
+  assert.equal(bridge.store.addWake({ channel: "C1", threadTs: root.ts, dueAt: Date.now() - 1, note: "ci again", key: "ci-check" }).existing, true);
+  assert.equal(await bridge.waker.poll(), 1);
+  const again = bridge.store.addWake({ channel: "C1", threadTs: root.ts, dueAt: Date.now() - 1, note: "ci later", key: "ci-check" });
+  assert.equal(again.existing, false);
+  assert.notEqual(again.row.id, first.row.id);
+  await bridge.manager.release("C1", root.ts);
+
+  const open = drivers.claude.open.bind(drivers.claude);
+  let failures = 1;
+  drivers.claude.open = async (o) => (failures-- > 0 ? Promise.reject(new Error("spawn EAGAIN")) : open(o));
+  assert.equal(await bridge.waker.poll(), 0);
+  const retried = bridge.store.getWake(again.row.id)!;
+  assert.equal(retried.state, "pending");
+  assert.equal(retried.attempts, 1);
+  assert.ok(retried.due_at > Date.now());
+  bridge.store.db.prepare("UPDATE wakes SET due_at = ? WHERE id = ?").run(Date.now() - 1, again.row.id);
+  assert.equal(await bridge.waker.poll(), 1);
+  assert.equal(bridge.store.getWake(again.row.id)!.state, "delivered");
+
+  // A thread the bridge never had is refused at once, not retried.
+  const lost = bridge.store.addWake({ channel: "C1", threadTs: "1700000000.000001", dueAt: Date.now() - 1, note: "x" }).row;
+  await bridge.waker.poll();
+  assert.equal(bridge.store.getWake(lost.id)!.state, "failed");
+});
+
+test("bridge wake list/cancel only take their exact forms; other notes starting with those words are wakes", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = mkdtempSync(join(tmpdir(), "wake-cli-"));
+  const db = join(dir, "bridge.db");
+  new Store(db).close();
+  const bin = join(import.meta.dirname, "..", "bin", "bridge");
+  const env = { ...process.env, BRIDGE_DB: db, BRIDGE_NODE: process.execPath, BRIDGE_CHANNEL: "C1", BRIDGE_THREAD_TS: "1800000000.000700" };
+  const run = (...args: string[]) => execFileSync(bin, args, { env, encoding: "utf8" });
+  assert.match(run("wake", "--in", "10m", "list", "the", "open", "PRs"), /wake #1/);
+  assert.match(run("wake", "--in", "10m", "cancel", "the", "deploy", "if", "red"), /wake #2/);
+  assert.match(run("wake", "list"), /list the open PRs/);
+  run("wake", "cancel", "1");
+  assert.doesNotMatch(run("wake", "list"), /list the open PRs/);
+});

@@ -1,8 +1,9 @@
-import type { AgentDriver, AgentSession } from "../agents/types.ts";
+import type { AgentDriver, AgentSession, OpenOptions } from "../agents/types.ts";
 import type { SlackApi } from "../slack/api.ts";
 import type { DisplayMode, RenderOptions, ThreadTarget } from "../slack/render.ts";
 import type { Store, ThreadKind } from "../store.ts";
 import { SessionBinding, type StallOptions } from "./binding.ts";
+import type { WakeTarget } from "./wakes.ts";
 
 export interface SessionSpec {
   agent: string;
@@ -21,9 +22,14 @@ export interface ManagerOptions {
   maxLiveSessions: number;
   renderOptions?: Partial<RenderOptions>;
   stall?: StallOptions;
+  /** What a full-tool session gets so `bridge wake` can address it; restricted sessions get nothing. */
+  sessionExtras?: (target: WakeTarget) => Pick<OpenOptions, "env" | "pathPrepend" | "systemNote">;
 }
 
 const keyOf = (channel: string, threadTs: string) => `${channel}:${threadTs}`;
+
+/** Every live session is running a turn, so none can make room for another; try again later. */
+export class SessionsBusy extends Error {}
 
 /**
  * Owns live agent sessions, one per Slack thread. A session idle past `idleMinutes`
@@ -99,6 +105,7 @@ export class SessionManager {
         resume: stored?.session_id,
         restricted: effective.restricted,
         ...(effective.sandboxed ? { readRoot: effective.cwd } : {}),
+        ...(effective.restricted ? {} : this.options.sessionExtras?.({ channel: target.channel, threadTs: target.threadTs })),
       });
       const binding = new SessionBinding(session, this.api, target, { ...this.options.renderOptions, ...(display ? { display } : {}) }, this.options.stall);
       binding.onExit = () => {
@@ -139,10 +146,10 @@ export class SessionManager {
   }
 
   /** Opens a session that no thread owns yet (silent schedules); the caller disposes it. */
-  async openDetached(spec: SessionSpec): Promise<AgentSession> {
+  async openDetached(spec: SessionSpec, wakeTarget?: WakeTarget): Promise<AgentSession> {
     const driver = this.drivers[spec.agent];
     if (!driver) throw new Error(`unknown agent "${spec.agent}" (configured: ${Object.keys(this.drivers).join(", ")})`);
-    return driver.open({ cwd: spec.cwd, model: spec.model });
+    return driver.open({ cwd: spec.cwd, model: spec.model, ...(wakeTarget ? this.options.sessionExtras?.(wakeTarget) : {}) });
   }
 
   /** Evicts the least recently used idle session when at capacity. */
@@ -150,7 +157,7 @@ export class SessionManager {
     if (this.live.size < this.options.maxLiveSessions) return;
     const idle = [...this.live.entries()].filter(([, b]) => !b.session.busy()).sort((a, b) => a[1].lastActive - b[1].lastActive);
     const victim = idle[0];
-    if (!victim) throw new Error(`all ${this.live.size} live sessions are busy (maxLiveSessions=${this.options.maxLiveSessions}); try again later or !stop one`);
+    if (!victim) throw new SessionsBusy(`all ${this.live.size} live sessions are busy (maxLiveSessions=${this.options.maxLiveSessions}); try again later or !stop one`);
     await this.close(victim[0]);
   }
 

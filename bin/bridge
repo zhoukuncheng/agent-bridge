@@ -1,0 +1,4 @@
+#!/bin/sh
+# Agent-side command line of agent-bridge; the bridge puts this directory first on agents' PATH.
+here=$(dirname "$(readlink -f "$0")")
+exec "${BRIDGE_NODE:-node}" --no-warnings "$here/../src/cli/bridge.ts" "$@"

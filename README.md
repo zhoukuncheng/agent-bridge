@@ -120,6 +120,19 @@ Commands are plain messages starting with `!` (no Slack slash commands are requi
 - `--silent` skips headers and streaming, posting only the final answer (`NO_REPLY` posts nothing). Replying to the posted answer resumes the session.
 - `--exec` executes the prompt as a shell command via `sh -c` in the schedule's working directory and posts stdout/stderr.
 
+### Wakes: the agent comes back by itself
+
+A turn that ends is over: background work the agent started (a background shell command, a background subagent) cannot report back on its own. Every full-tool Slack session therefore gets a `bridge` command on its `PATH` (from [`bin/`](bin/bridge)) and a short note in its system prompt (runtimes that support an appended prompt, such as Claude Code) explaining it:
+
+```sh
+bridge wake --in 20m "check whether CI passed on PR 42"   # come back to this thread later
+bridge wake --at 15:30 "post the summary"                  # the next 15:30, local time
+long-job.sh; bridge wake --from long-job "done: $(tail -1 out.log)"   # a background job wakes the session with its result
+bridge wake list | bridge wake cancel <id>
+```
+
+A wake is stored in the bridge's SQLite database, so it survives restarts; one that came due while the bridge was down is delivered on start and says how late it is. At its time the bridge posts `⏰ wake #id` in the thread and sends the note to the session, resuming it if it was released. `--from NAME` marks a wake as coming from a script, and the agent is told to treat its text as information rather than instructions. `--id KEY` makes a repeated call return the pending wake with that key instead of adding another; once it is delivered or cancelled the key is free again. A delivery that fails in a way that may pass (Slack or the agent failing to start) is retried three times, a minute apart and more, before the wake is marked failed. A silent schedule's wake waits until the run ends and then continues in the run's answer thread (or a new one, if the run posted nothing). 🔒 read-only sessions get no `bridge` command.
+
 ### 4. Streaming & Display Modes
 
 - **`display: "concise"` (default)** — Folds a turn's tool calls and intermediate narration into a single updating progress card (summarized at completion, e.g., `5 steps · Bash ×3, Read ×2`) while streaming only the final answer as text. Text is held for up to 2.5 seconds; if a tool call follows, it becomes the progress card title instead of streaming into the answer.

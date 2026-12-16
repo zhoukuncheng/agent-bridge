@@ -48,6 +48,7 @@ const timers = [
   }, 15_000),
   setInterval(() => {
     store.pruneHandled(7 * 86_400_000);
+    store.pruneWakes(30 * 86_400_000);
     pruneAttachments(expandHome(config.filesDir), config.fileRetentionDays);
   }, 6 * 3_600_000),
 ];
@@ -55,6 +56,7 @@ pruneAttachments(expandHome(config.filesDir), config.fileRetentionDays);
 
 bridge.manager.start();
 void bridge.scheduler.start();
+bridge.waker.start();
 await app.start();
 if (aliveAt) {
   const since = Math.max(aliveAt - 60_000, Date.now() - config.backfillMinutes * 60_000);
