@@ -168,7 +168,7 @@ export class Router {
           const spec = this.spec(msg.channel, command.options, "oneshot");
           spec.startedBy = msg.user;
           const prompt = command.prompt + (await this.attachments(msg, anchor));
-          await this.reply(msg.channel, anchor, `▶️ one-shot · *${spec.agent}* · \`${spec.cwd}\``);
+          await this.reply(msg.channel, anchor, `▶️ one-shot · *${spec.agent}*`);
           this.track(this.deps.runner.runOnce({ target, spec, prompt, timeoutMinutes: command.options.timeoutMinutes ?? config.runTimeoutMinutes }));
           return;
         }
@@ -334,7 +334,7 @@ export class Router {
       await this.reply(
         target.channel,
         target.threadTs,
-        `🤖 *${spec.agent}*${spec.model ? ` (${spec.model})` : ""} · \`${spec.cwd}\` · session \`${binding.session.id.slice(0, 8)}\` — reply here to continue, \`!stop\` to stop${lock}`,
+        `🤖 *${spec.agent}*${spec.model ? ` (${spec.model})` : ""} · session \`${binding.session.id.slice(0, 8)}\` — reply here to continue, \`!stop\` to stop${lock}`,
       );
     }
     this.deps.store.touchThread(target.channel, target.threadTs);
@@ -372,7 +372,7 @@ export class Router {
     const live = this.deps.manager.get(msg.channel, anchor);
     const lines = [
       stored
-        ? `*${stored.agent}* · \`${stored.cwd}\` · session \`${stored.session_id}\` · ${live ? (live.session.busy() ? "running" : "idle (live)") : "released"}${stored.restricted ? " · 🔒 read-only" : ""}${stored.display ? ` · display ${stored.display}` : ""}${stored.mention_only ? " · mention-only" : ""}`
+        ? `*${stored.agent}* · session \`${stored.session_id}\` · ${live ? (live.session.busy() ? "running" : "idle (live)") : "released"}${stored.restricted ? " · 🔒 read-only" : ""}${stored.display ? ` · display ${stored.display}` : ""}${stored.mention_only ? " · mention-only" : ""}`
         : "no session in this thread",
       `live sessions: ${this.deps.manager.liveCount()}/${this.deps.config.maxLiveSessions}`,
     ];
